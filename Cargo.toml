@@ -13,7 +13,9 @@ publish = false
 name = "bxatlas"
 
 [dependencies]
-bixverse-sc-data = { version = "0.12", default-features = false }
+# PoC only: CellChunkIndex is not on crates.io yet. Back to a version once
+# the branch is released.
+bixverse-sc-data = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-bxatlas-seacell-fix", default-features = false }
 bytes = "1.12.2"
 futures = "0.3.34"
 indexmap = "2.14.2"
@@ -31,10 +33,6 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 cloud = ["object_store/aws"]
 # h5ad ingest; needs HDF5 on the system.
 h5 = ["bixverse-sc-data/h5"]
-
-# PoC only: CellChunkIndex is not on crates.io until bixverse-rs 0.12.1.
-[patch.crates-io]
-bixverse-sc-data = { path = "../../../../bixverse-rs/crates/bixverse-sc-data" }
 
 [profile.release]
 opt-level = 3

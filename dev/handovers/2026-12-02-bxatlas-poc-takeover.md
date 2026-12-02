@@ -10,13 +10,11 @@ For Mi (and her agents), taking over from Gregor's session.
 - bixverse-rs: `feat-bxatlas-seacell-fix`, commit `18f8b8d` adds
   `store/chunk_index.rs` (`CellChunkIndex`: decode v5 cell chunks fetched by
   byte range, xxh3 checked) and `v5_tail_start` in `store/v5.rs`. Not
-  released. Gregor is cutting 0.12.1 from that branch (also carries a
-  SEACells fix).
-- Both `Cargo.toml`s (root and `python/`) carry a `[patch.crates-io]` to
-  that bixverse-rs checkout, relative to a worktree under
-  `.claude/worktrees/`. From the main checkout or CI the path is wrong. Drop
-  the patch and bump to `bixverse-sc-data = "0.12.1"` once it is out; CI
-  fails until then.
+  released. The branch also carries a SEACells fix and is bumped to 0.13.0
+  for release.
+- Both `Cargo.toml`s (root and `python/`) take `bixverse-sc-data` from that
+  GitHub branch, pinned in `Cargo.lock` at `5c868a8`. Swap back to a
+  crates.io version once the release is out.
 
 ## State
 

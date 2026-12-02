@@ -14,9 +14,32 @@ name = "bxatlas"
 
 [dependencies]
 bixverse-sc-data = { version = "0.12", default-features = false }
+bytes = "1.12.2"
+futures = "0.3.34"
+indexmap = "2.14.2"
+num-traits = "0.2.19"
+object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.18"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+[features]
+# S3 (and S3-compatible stores such as MinIO) through object_store.
+cloud = ["object_store/aws"]
+# h5ad ingest; needs HDF5 on the system.
+h5 = ["bixverse-sc-data/h5"]
+
+# PoC only: CellChunkIndex is not on crates.io until bixverse-rs 0.12.1.
+[patch.crates-io]
+bixverse-sc-data = { path = "../../../../bixverse-rs/crates/bixverse-sc-data" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+
+[dev-dependencies]
+tempfile = "3.27.0"

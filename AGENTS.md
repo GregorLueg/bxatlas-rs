@@ -28,10 +28,7 @@ Structure (shape A PoC in place, catalogue and materialise not yet):
   current design under discussion is `dev/design-proposal.md`.
 - Upstream: `bixverse-sc-data` from crates.io (bixverse-rs) owns the v5
   chunk codec and the local `SingleCells` store. Codec bugs get fixed there,
-  not patched over here. Until the release that carries `CellChunkIndex` is
-  on crates.io, both `Cargo.toml`s take it from GitHub, branch
-  `feat-bxatlas-seacell-fix` (pinned by `Cargo.lock`; `cargo update -p
-  bixverse-sc-data` to pick up new commits).
+  not patched over here.
 
 The on-disk layout of an experiment, still open for discussion. Shape A
 (built) shards the cell-major counts into plain v5 stores; `obs.parquet`,

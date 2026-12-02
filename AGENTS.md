@@ -60,6 +60,11 @@ uv run ruff check . && uv run ruff format --check .
 uv run ty check
 ```
 
+HDF5: the Python bindings build libhdf5 from source (`hdf5-static`), so
+they need cmake, not an installed HDF5. The first build takes about a minute
+longer. The root crate's `h5` feature links a system libhdf5 instead (found
+via `HDF5_DIR` or pkg-config); default features need neither.
+
 ## Style guides
 
 Read the matching guide before writing or reviewing code:

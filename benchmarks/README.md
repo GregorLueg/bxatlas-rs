@@ -9,17 +9,18 @@ section 5. This is the contract.
 ```text
 benchmarks/
   make_synthetic.py   synthetic h5ad, standalone uv script (PEP 723)
-  prepare.py          h5ad -> bxatlas experiments + anndata Zarr, upload
+  prepare.py          h5ad -> bxatlas, anndata Zarr, TileDB-SOMA; upload
   run.py              verify every contender, then time every workload
-  <contender>/read.py one reader per contender: bxatlas, zarr
+  <contender>/read.py one reader per contender: bxatlas, zarr, tiledb
+  tiledb/write.py     h5ad -> TileDB-SOMA, called by prepare.py
   data/               inputs and the MinIO data dir, never committed
-  results/            raw outputs (runs.jsonl), never committed
+  results/            raw outputs (runs<tag>.jsonl), never committed
 ```
 
-`make_synthetic.py` runs with `uv run benchmarks/make_synthetic.py`. The rest
-runs in the `python/` project environment, because the bxatlas reader needs
-the local build: `uv run --project ../python python run.py ...` from
-`benchmarks/`. Results worth keeping go into the PR description or `dev/`, as
+`make_synthetic.py` and the `tiledb/` scripts are standalone uv scripts
+(PEP 723); tiledbsoma stays out of the `python/` env. The rest runs in the
+`python/` project environment, because the bxatlas reader needs the local
+build: `uv run --project ../python python run.py ...` from `benchmarks/`. Results worth keeping go into the PR description or `dev/`, as
 tables.
 
 ## MinIO
@@ -38,6 +39,17 @@ mc mb bench/atlas
 Requests and bytes sent are counted server side with `mc admin trace`
 around each reader process. MinIO's Prometheus counters lag by more than a
 minute, too slow to diff per run.
+
+Latency comes from toxiproxy (`brew install toxiproxy`) in front of MinIO,
+20 ms on every response:
+
+```bash
+toxiproxy-server -host 127.0.0.1 -port 8474 &
+toxiproxy-cli create -l 127.0.0.1:9001 -u 127.0.0.1:9000 minio
+toxiproxy-cli toxic add -t latency -a latency=20 -d minio
+uv run --project ../python python run.py --name synth_100k --h5ad ... \
+  --endpoint http://127.0.0.1:9001 --tag _20ms
+```
 
 ## Rules
 

@@ -2,12 +2,15 @@
 
 Each timed run is a fresh process (cold client: no cached manifest, indptr or
 connections). Requests and bytes sent come from the server: `mc admin trace`
-runs around each read and logs every S3 call, so both clients are counted the
+runs around each read and logs every S3 call, so every client is counted the
 same way. (MinIO's Prometheus counters lag by more than a minute, too slow to
 diff per run.) The server's page cache stays warm; say so when reporting.
 
 Before timing, every contender's read of the 1 % subset is checked against
 the h5ad.
+
+`--endpoint` points the readers somewhere else, e.g. a toxiproxy port in
+front of MinIO to add latency; trace still counts at the server.
 
 Runs in the `python/` project environment:
 `uv run --project ../python python run.py --name synth_100k --h5ad ...`.
@@ -43,7 +46,7 @@ SEED = 42
 
 
 @beartype
-def _traced(script: Path, url: str, cells: Path) -> dict:
+def _traced(cmd: list[str], url: str, cells: Path, endpoint: str) -> dict:
     """Run one reader process under `mc admin trace`.
 
     Returns the reader's JSON plus the S3 calls it made and the bytes the
@@ -56,7 +59,7 @@ def _traced(script: Path, url: str, cells: Path) -> dict:
         text=True,
     )
     time.sleep(TRACE_SETTLE_S)
-    r = _read(script, url, cells)
+    r = _read(cmd, url, cells, endpoint)
     time.sleep(TRACE_SETTLE_S)
     trace.terminate()
     calls = [json.loads(line) for line in trace.communicate()[0].splitlines()]
@@ -89,34 +92,40 @@ def _workloads(n_cells: int, out: Path) -> dict[str, Path]:
 
 
 @beartype
-def _contenders(name: str) -> dict[str, tuple[Path, str]]:
-    """Reader script and URL per contender, from what prepare.py wrote."""
+def _contenders(name: str) -> dict[str, tuple[list[str], str]]:
+    """Reader command and URL per contender, from what prepare.py wrote.
+
+    bxatlas and Zarr run in this env (the local bxatlas build); TileDB-SOMA
+    runs as a standalone uv script, so `uv run` resolves its env first.
+    """
     report = json.loads((HERE / "data" / name / "prepare.json").read_text())
     out = {
         f"bxatlas_{cps}": (
-            HERE / "bxatlas" / "read.py",
+            [sys.executable, str(HERE / "bxatlas" / "read.py")],
             f"s3://atlas/{name}/bxatlas_{cps}",
         )
         for cps in report["bxatlas"]
     }
-    out["zarr"] = (HERE / "zarr" / "read.py", f"s3://atlas/{name}/zarr")
+    out["zarr"] = (
+        [sys.executable, str(HERE / "zarr" / "read.py")],
+        f"s3://atlas/{name}/zarr",
+    )
+    if "tiledb" in report:
+        out["tiledb"] = (
+            ["uv", "run", "--quiet", str(HERE / "tiledb" / "read.py")],
+            f"s3://atlas/{name}/tiledb",
+        )
     return out
 
 
 @beartype
-def _read(script: Path, url: str, cells: Path, extra: list[str] | None = None) -> dict:
+def _read(
+    cmd: list[str], url: str, cells: Path, endpoint: str, extra: list[str] | None = None
+) -> dict:
     """Run one reader process and parse its JSON line."""
     res = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "--url",
-            url,
-            "--cells",
-            str(cells),
-            *(extra or []),
-        ],
-        env={**os.environ, **S3_ENV},
+        [*cmd, "--url", url, "--cells", str(cells), *(extra or [])],
+        env={**os.environ, **S3_ENV, "AWS_ENDPOINT": endpoint},
         capture_output=True,
         text=True,
         check=True,
@@ -129,17 +138,32 @@ def _read(script: Path, url: str, cells: Path, extra: list[str] | None = None) -
 @click.option("--h5ad", type=click.Path(path_type=Path, exists=True), required=True)
 @click.option("--reps", type=int, default=3)
 @click.option("--workload", "only", multiple=True, help="Run only these workloads")
+@click.option("--contender", "pick", multiple=True, help="Run only these contenders")
+@click.option(
+    "--endpoint",
+    default="http://127.0.0.1:9000",
+    help="S3 endpoint the readers use, e.g. the toxiproxy port for latency",
+)
+@click.option("--tag", default="", help="Suffix for runs<tag>.jsonl")
 @beartype
-def main(name: str, h5ad: Path, reps: int, only: tuple[str, ...]) -> None:
+def main(
+    name: str,
+    h5ad: Path,
+    reps: int,
+    only: tuple[str, ...],
+    pick: tuple[str, ...],
+    endpoint: str,
+    tag: str,
+) -> None:
     """Verify, then time every workload for every contender."""
     adata = ad.read_h5ad(h5ad, backed="r")
     work = _workloads(adata.n_obs, HERE / "results" / name / "cells")
-    contenders = _contenders(name)
+    contenders = {c: v for c, v in _contenders(name).items() if not pick or c in pick}
 
     want = sp.csr_matrix(adata.X[np.load(work["rand_1"])])
-    for c, (script, url) in contenders.items():
+    for c, (cmd, url) in contenders.items():
         dump = HERE / "results" / name / f"verify_{c}.npz"
-        _read(script, url, work["rand_1"], ["--out", str(dump)])
+        _read(cmd, url, work["rand_1"], endpoint, ["--out", str(dump)])
         got = sp.load_npz(dump)
         if got.shape != want.shape or (got.astype(np.float64) != want).nnz:
             raise SystemExit(f"{c}: 1 % subset differs from the h5ad")
@@ -148,10 +172,10 @@ def main(name: str, h5ad: Path, reps: int, only: tuple[str, ...]) -> None:
     rows = []
     for w in only or work:
         for _ in range(reps):
-            for c, (script, url) in contenders.items():
-                r = _traced(script, url, work[w])
-                rows.append(r | {"workload": w, "contender": c})
-    out = HERE / "results" / name / "runs.jsonl"
+            for c, (cmd, url) in contenders.items():
+                r = _traced(cmd, url, work[w], endpoint)
+                rows.append(r | {"workload": w, "contender": c, "endpoint": endpoint})
+    out = HERE / "results" / name / f"runs{tag}.jsonl"
     out.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
     by = defaultdict(list)

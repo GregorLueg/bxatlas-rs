@@ -1,9 +1,10 @@
 """Build every contender's copy of one h5ad and upload it to the bucket.
 
-Writes under `data/<name>/`: one bxatlas experiment per shard size and the
-anndata Zarr v3 store at anndata's defaults, then mirrors `data/<name>/` to
-`s3://<bucket>/<name>/` with `mc`. Records ingest times, stored bytes and the
-Zarr array layout in `data/<name>/prepare.json`.
+Writes under `data/<name>/`: one bxatlas experiment per shard size, the
+anndata Zarr v3 store at anndata's defaults and a TileDB-SOMA experiment at
+tiledbsoma's defaults (`tiledb/write.py`, its own uv env), then mirrors
+`data/<name>/` to `s3://<bucket>/<name>/` with `mc`. Records ingest times,
+stored bytes and the Zarr array layout in `data/<name>/prepare.json`.
 
 Runs in the `python/` project environment:
 `uv run --project ../python python prepare.py --h5ad ... --name ...`.
@@ -11,6 +12,7 @@ Needs `MC_HOST_bench` set for `mc`.
 """
 
 import json
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -22,7 +24,8 @@ from beartype import beartype
 
 import bxatlas
 
-DATA = Path(__file__).parent / "data"
+HERE = Path(__file__).parent
+DATA = HERE / "data"
 
 
 @beartype
@@ -57,7 +60,7 @@ def main(h5ad: Path, name: str, cells_per_shard: tuple[int, ...], bucket: str) -
     """Ingest, write Zarr, upload."""
     out = DATA / name
     out.mkdir(parents=True, exist_ok=True)
-    report: dict = {"h5ad": str(h5ad), "bxatlas": {}, "zarr": {}}
+    report: dict = {"h5ad": str(h5ad), "bxatlas": {}, "zarr": {}, "tiledb": {}}
 
     for cps in cells_per_shard:
         exp = out / f"bxatlas_{cps}"
@@ -76,6 +79,26 @@ def main(h5ad: Path, name: str, cells_per_shard: tuple[int, ...], bucket: str) -
         "bytes": _dir_bytes(out / "zarr"),
         "nnz": int(adata.X.nnz),
         "layout": _zarr_layout(out / "zarr"),
+    }
+
+    # from_h5ad refuses to write over an existing experiment.
+    shutil.rmtree(out / "tiledb", ignore_errors=True)
+    t0 = time.perf_counter()
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            str(HERE / "tiledb" / "write.py"),
+            "--h5ad",
+            str(h5ad),
+            "--out",
+            str(out / "tiledb"),
+        ],
+        check=True,
+    )
+    report["tiledb"] = {
+        "ingest_s": time.perf_counter() - t0,
+        "bytes": _dir_bytes(out / "tiledb"),
     }
 
     (out / "prepare.json").write_text(json.dumps(report, indent=2))

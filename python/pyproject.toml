@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.15,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "bxatlas"
+description = "Atlas-scale, cloud-first storage for single cell counts, built on the bixverse v5 format."
+license = { text = "MIT" }
+authors = [
+    { name = "Gregor Lueg", email = "gregorlueg@me.com" },
+    { name = "Mi Trinh", email = "mi.k.trinh@gmail.com" },
+]
+requires-python = ">=3.11"
+dependencies = []
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Repository = "https://github.com/GregorLueg/bxatlas-rs"
+
+[dependency-groups]
+dev = ["maturin>=1.15,<2.0", "pytest>=8", "ruff>=0.9", "ty>=0.0.1"]
+
+[tool.maturin]
+manifest-path = "Cargo.toml"
+module-name = "bxatlas._bxatlas"
+python-source = "."
+strip = true
+include = ["bxatlas/py.typed", "bxatlas/*.pyi"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["bxatlas"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,10 @@
+target/
+.venv/
+__pycache__/
+*.so
+*.pyd
+.DS_Store
+benchmarks/data/
+benchmarks/results/
+.claude/settings.local.json
+.claude/worktrees/

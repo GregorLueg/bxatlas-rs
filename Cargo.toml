@@ -1,0 +1,22 @@
+[package]
+name = "bxatlas-rs"
+version = "0.1.0"
+edition = "2024"
+authors = ["Gregor Lueg <gregorlueg@me.com>", "Mi Trinh <mi.k.trinh@gmail.com>"]
+license = "MIT"
+description = "Atlas-scale, cloud-first storage for single cell counts, built on the bixverse v5 format"
+repository = "https://github.com/GregorLueg/bxatlas-rs"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "bxatlas"
+
+[dependencies]
+bixverse-sc-data = { version = "0.12", default-features = false }
+thiserror = "2.0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4

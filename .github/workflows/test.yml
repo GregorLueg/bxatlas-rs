@@ -1,0 +1,29 @@
+name: Test the package
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'python/**'
+      - 'benchmarks/**'
+      - 'dev/**'
+      - '**/*.md'
+      - '.claude/**'
+      - '.github/workflows/python-*.yml'
+  pull_request:
+    branches: [ main ]
+    paths-ignore:
+      - 'python/**'
+      - 'benchmarks/**'
+      - 'dev/**'
+      - '**/*.md'
+      - '.claude/**'
+      - '.github/workflows/python-*.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    uses: GregorLueg/personal-actions/.github/workflows/rust-test.yml@v1

@@ -12,12 +12,13 @@ of cells on object storage (S3), selected remotely, materialised locally for
 analysis. This is high-performance code. Every byte read from the bucket and
 every request counts.
 
-Planned structure (most of it does not exist yet):
+Structure (shape A PoC in place, catalogue and materialise not yet):
 
-- `src/`: the Rust core, crate `bxatlas-rs`, lib `bxatlas`. Experiment
-  manifest, cloud-optimised fragment container, range-read I/O
-  (`object_store` behind a `cloud` feature), ingest and materialise. Errors
-  in `src/errors.rs`, one enum.
+- `src/`: the Rust core, crate `bxatlas-rs`, lib `bxatlas`.
+  `manifest.rs` (experiment manifest), `ingest.rs` (v5 store or h5ad in,
+  sharded experiment out; h5ad behind the `h5` feature), `remote.rs`
+  (cell reads over `object_store`, S3 behind the `cloud` feature, implements
+  `SingleCellReading`). Errors in `src/errors.rs`, one enum.
 - `python/`: the PyO3 wrapper (`bxatlas._bxatlas`) and the thin `bxatlas`
   Python package over it. Its own cargo workspace root, so a root
   `cargo test` never compiles pyo3.
@@ -29,14 +30,16 @@ Planned structure (most of it does not exist yet):
   chunk codec and the local `SingleCells` store. Codec bugs get fixed there,
   not patched over here.
 
-The on-disk layout of an experiment, still open for discussion:
+The on-disk layout of an experiment, still open for discussion. Shape A
+(built) shards the cell-major counts into plain v5 stores; `obs.parquet`,
+`var.parquet` and `genes.bx` do not exist yet:
 
 ```text
 <experiment>/
   manifest.json
   obs.parquet
   ms/<measurement>/var.parquet
-  ms/<measurement>/cells.bx
+  ms/<measurement>/cells/000000.bx, 000001.bx, ...
   ms/<measurement>/genes.bx
 ```
 
@@ -53,6 +56,11 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 uv run ty check
 ```
+
+HDF5: the Python bindings build libhdf5 from source (`hdf5-static`), so
+they need cmake, not an installed HDF5. The first build takes about a minute
+longer. The root crate's `h5` feature links a system libhdf5 instead (found
+via `HDF5_DIR` or pkg-config); default features need neither.
 
 ## Style guides
 

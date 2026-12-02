@@ -6,3 +6,6 @@
 //! `dev/design-proposal.md` for the layout under discussion.
 
 pub mod errors;
+pub mod ingest;
+pub mod manifest;
+pub mod remote;

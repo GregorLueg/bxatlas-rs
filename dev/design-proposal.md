@@ -1,6 +1,8 @@
 # Design proposal: bxatlas
 
-Status: draft for discussion, written 2026-12-02. Nothing here is measured.
+Status: draft for discussion, written 2026-12-02. Shape A (section 3) is
+built as a PoC; its first numbers, synthetic data on local MinIO, are in
+`dev/bench-2026-12-02-synth-100k-minio.md`. Everything else is unmeasured.
 Statements about Zarr, TileDB-SOMA and anndata come from memory and need
 checking against their code before we lean on them.
 
@@ -21,8 +23,9 @@ Carried over from the atlas-scale proposal:
 - **Select once remotely, compute many times locally.** HVG, PCA, kNN,
   clustering, DGE all read the data many times. They run on a materialised
   local v5 store. One-pass jobs (atlas-wide QC, one signature across 40M
-  cells, pseudobulk) stream from the bucket instead. No random-access remote
-  reader behind `SingleCellReading`.
+  cells, pseudobulk) stream from the bucket instead. The shape A PoC does
+  put a remote cell reader behind `SingleCellReading` (`src/remote.rs`), for
+  benchmarking against Zarr; whether it stays is open.
 - **Union feature space.** Each dataset keeps the genes it measured, keyed by
   unversioned Ensembl ID. The atlas universe is the union plus a dataset x
   gene presence matrix, so "not measured" stays distinct from zero. Remap on
@@ -47,7 +50,8 @@ map). The v5 container (`store/v5.rs`) is now the starting point.
                              QC metrics, annotations, Cell Ontology id, bucket
   ms/<measurement>/          one per modality (RNA, ADT, ATAC)
     var.parquet              Ensembl id, symbol, Ensembl release
-    cells.bx                 cell-major counts, fragmented
+    cells.bx                 cell-major counts, fragmented (shape A:
+                             cells/NNNNNN.bx, one v5 store per shard)
     genes.bx                 gene-major counts (optional, see section 6)
 ```
 
@@ -105,6 +109,13 @@ Two shapes to settle:
   every shard is a valid local v5 file.
 - **(B) One object per measurement.** New container, v5 chunks inside. Fewer
   objects and requests, needs its own reader and writer.
+
+Shape A as built: the manifest lists every shard with byte size, whole-file
+xxh3 and where its v5 tail starts. Opening a shard is two range reads (the
+128-byte header, then the tail with the offsets, library sizes and per-chunk
+checksums). Chunks come through `get_ranges` and are checked against their
+xxh3 before decode (`CellChunkIndex` in bixverse-sc-data). The tail is
+O(cells per shard), not O(n_fragments): about 0.2 MB per 10k-cell shard.
 
 Fragment target size is unmeasured. Object stores have tens of ms to first
 byte and like parallel ranges of a few to tens of MB. CyteArc runs 1 GB

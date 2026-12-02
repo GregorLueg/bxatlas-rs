@@ -8,14 +8,36 @@ section 5. This is the contract.
 
 ```text
 benchmarks/
-  <contender>/        one directory per contender: bxatlas, zarr, tiledb
-    *.py              standalone uv scripts, dependencies inline (PEP 723)
-  data/               inputs, never committed
-  results/            raw outputs, never committed
+  make_synthetic.py   synthetic h5ad, standalone uv script (PEP 723)
+  prepare.py          h5ad -> bxatlas experiments + anndata Zarr, upload
+  run.py              verify every contender, then time every workload
+  <contender>/read.py one reader per contender: bxatlas, zarr
+  data/               inputs and the MinIO data dir, never committed
+  results/            raw outputs (runs.jsonl), never committed
 ```
 
-Run a script with `uv run benchmarks/<contender>/<script>.py`. Results worth
-keeping go into the PR description or `dev/`, as tables.
+`make_synthetic.py` runs with `uv run benchmarks/make_synthetic.py`. The rest
+runs in the `python/` project environment, because the bxatlas reader needs
+the local build: `uv run --project ../python python run.py ...` from
+`benchmarks/`. Results worth keeping go into the PR description or `dev/`, as
+tables.
+
+## MinIO
+
+Docker images for MinIO no longer pull, so it comes from Homebrew
+(`brew install minio minio-mc`):
+
+```bash
+MINIO_ROOT_USER=bench MINIO_ROOT_PASSWORD=benchbench \
+  minio server --address 127.0.0.1:9000 --console-address 127.0.0.1:9002 \
+  benchmarks/data/minio
+export MC_HOST_bench=http://bench:benchbench@127.0.0.1:9000
+mc mb bench/atlas
+```
+
+Requests and bytes sent are counted server side with `mc admin trace`
+around each reader process. MinIO's Prometheus counters lag by more than a
+minute, too slow to diff per run.
 
 ## Rules
 

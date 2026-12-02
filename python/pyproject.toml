@@ -11,7 +11,11 @@ authors = [
     { name = "Mi Trinh", email = "mi.k.trinh@gmail.com" },
 ]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "beartype>=0.23.1",
+    "numpy>=2.4.6",
+    "scipy>=1.17.1",
+]
 dynamic = ["version"]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -24,7 +28,13 @@ classifiers = [
 Repository = "https://github.com/GregorLueg/bxatlas-rs"
 
 [dependency-groups]
-dev = ["maturin>=1.15,<2.0", "pytest>=8", "ruff>=0.9", "ty>=0.0.1"]
+dev = [
+    "anndata>=0.12.19",
+    "maturin>=1.15,<2.0",
+    "pytest>=8",
+    "ruff>=0.9",
+    "ty>=0.0.1",
+]
 
 [tool.maturin]
 manifest-path = "Cargo.toml"

@@ -15,8 +15,14 @@ name = "_bxatlas"
 crate-type = ["cdylib"]
 
 [dependencies]
-bxatlas-rs = { path = ".." }
+bxatlas-rs = { path = "..", features = ["cloud", "h5"] }
+bixverse-sc-data = { version = "0.12", default-features = false, features = ["h5"] }
+numpy = "0.29"
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
+
+# PoC only, mirrors the root Cargo.toml: patches do not cross workspaces.
+[patch.crates-io]
+bixverse-sc-data = { path = "../../../../../bixverse-rs/crates/bixverse-sc-data" }
 
 [profile.release]
 lto = "thin"

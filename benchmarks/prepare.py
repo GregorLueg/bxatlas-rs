@@ -1,0 +1,90 @@
+"""Build every contender's copy of one h5ad and upload it to the bucket.
+
+Writes under `data/<name>/`: one bxatlas experiment per shard size and the
+anndata Zarr v3 store at anndata's defaults, then mirrors `data/<name>/` to
+`s3://<bucket>/<name>/` with `mc`. Records ingest times, stored bytes and the
+Zarr array layout in `data/<name>/prepare.json`.
+
+Runs in the `python/` project environment:
+`uv run --project ../python python prepare.py --h5ad ... --name ...`.
+Needs `MC_HOST_bench` set for `mc`.
+"""
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import anndata as ad
+import click
+import zarr
+from beartype import beartype
+
+import bxatlas
+
+DATA = Path(__file__).parent / "data"
+
+
+@beartype
+def _dir_bytes(path: Path) -> int:
+    """Bytes stored under a directory."""
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+@beartype
+def _zarr_layout(path: Path) -> dict[str, dict]:
+    """Shape, chunks, shards and codecs of the arrays under X."""
+    x = zarr.open_group(path, mode="r")["X"]
+    return {
+        k: {
+            "shape": a.shape,
+            "dtype": str(a.dtype),
+            "chunks": a.chunks,
+            "shards": a.shards,
+            "codecs": [str(c) for c in a.metadata.codecs],
+        }
+        for k, a in x.arrays()
+    }
+
+
+@click.command()
+@click.option("--h5ad", type=click.Path(path_type=Path, exists=True), required=True)
+@click.option("--name", required=True, help="Data set name, the bucket prefix")
+@click.option("--cells-per-shard", type=int, multiple=True, default=[10_000, 50_000])
+@click.option("--bucket", default="bench/atlas", help="mc target, alias/bucket")
+@beartype
+def main(h5ad: Path, name: str, cells_per_shard: tuple[int, ...], bucket: str) -> None:
+    """Ingest, write Zarr, upload."""
+    out = DATA / name
+    out.mkdir(parents=True, exist_ok=True)
+    report: dict = {"h5ad": str(h5ad), "bxatlas": {}, "zarr": {}}
+
+    for cps in cells_per_shard:
+        exp = out / f"bxatlas_{cps}"
+        t0 = time.perf_counter()
+        bxatlas.ingest_h5ad(h5ad, exp, cells_per_shard=cps)
+        report["bxatlas"][str(cps)] = {
+            "ingest_s": time.perf_counter() - t0,
+            "bytes": _dir_bytes(exp),
+        }
+
+    t0 = time.perf_counter()
+    adata = ad.read_h5ad(h5ad)
+    adata.write_zarr(out / "zarr")
+    report["zarr"] = {
+        "ingest_s": time.perf_counter() - t0,
+        "bytes": _dir_bytes(out / "zarr"),
+        "nnz": int(adata.X.nnz),
+        "layout": _zarr_layout(out / "zarr"),
+    }
+
+    (out / "prepare.json").write_text(json.dumps(report, indent=2))
+    subprocess.run(
+        ["mc", "mirror", "--overwrite", "--quiet", str(out), f"{bucket}/{name}"],
+        check=True,
+    )
+    click.echo(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

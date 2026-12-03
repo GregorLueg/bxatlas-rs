@@ -2,7 +2,9 @@
 
 Status: draft for discussion, written 2026-12-02. Shape A (section 3) is
 built as a PoC; its first numbers, synthetic data on local MinIO, are in
-`dev/bench-2026-12-02-synth-100k-minio.md`. Everything else is unmeasured.
+`dev/bench-2026-12-02-synth-100k-minio.md`. Atlas reads and materialise
+(section 4) are built over experiments listed by hand; the catalogue is not.
+Everything else is unmeasured.
 Statements about Zarr, TileDB-SOMA and anndata come from memory and need
 checking against their code before we lean on them.
 
@@ -55,6 +57,14 @@ map). The v5 container (`store/v5.rs`) is now the starting point.
                              cells/NNNNNN.bx, one v5 store per shard)
     genes.bx                 gene-major counts (optional, see section 6)
 ```
+
+Built so far (manifest version 3): h5ad ingest writes `obs.parquet` as the
+h5ad obs in cell order (index as `cell_id`, categoricals as strings) and
+`var.parquet` as `gene_id` (unversioned Ensembl id, ascending, unique),
+`var_index` (the h5ad var name) and the other var columns. Counts are
+reordered to match, so local gene `j` is var row `j`. No harmonised columns,
+bucket or Ensembl release yet. Parquet hashes are recorded but not checked
+on read.
 
 The manifest is the only thing a reader must fetch to know what exists. No
 bucket listing, ever: listing is slow and eventually consistent on some
@@ -173,10 +183,13 @@ accepted.
 **Reads.**
 
 - Materialise: selection in, a plain local v5 store out (CSR and CSC,
-  `obs.parquet`, presence side table). Cells from different experiments live
-  in different local gene spaces, so chunks are decoded, remapped to the
-  union and re-encoded; no byte copy across experiments. Re-encode cost is
-  unmeasured.
+  `obs.parquet`, `var.parquet`, `presence.parquet`). Cells from different
+  experiments live in different local gene spaces, so chunks are decoded,
+  remapped to the union and re-encoded; no byte copy across experiments.
+  Re-encode cost is unmeasured. Rust writes the counts and returns the store
+  genes; Python writes the parquet. `obs.parquet` leads with `experiment`
+  and `local_row`; `presence.parquet` is long form, `experiment` and
+  `gene_idx`.
 - Remote: `Atlas` implements `SingleCellReading`, built on `Experiment`: map
   indices, group by experiment, read, remap, restore order.
   `dims().total_genes` is the universe size.
@@ -188,8 +201,15 @@ accepted.
   cell subset. An atlas-wide gene read is at least one range read per
   experiment.
 
-**Feature space of a materialised store:** the union, with a dataset x gene
-presence table alongside, so "not measured" stays distinct from zero.
+**Feature space of a materialised store:** the union of the genes measured
+by the experiments the selected cells come from (decided 2026-12-03), with a
+dataset x gene presence table alongside, so "not measured" stays distinct
+from zero.
+
+Until the catalogue exists, `bxatlas.Atlas` builds the universe itself: it
+reads every experiment's manifest and `var.parquet` and sorts the union of
+`gene_id`. Gene metadata of the universe comes from the first experiment, in
+atlas order, that measured the gene.
 
 ## 5. Fair comparison
 

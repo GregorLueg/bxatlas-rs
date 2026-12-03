@@ -199,7 +199,7 @@ impl Atlas {
     /// CSC matrix.
     ///
     /// A gene an experiment did not measure has no entries for that
-    /// experiment's cells; the presence table tells "not measured" from zero.
+    /// experiment's cells; its gene map tells "not measured" from zero.
     /// Rows within a column ascend.
     ///
     /// ### Params

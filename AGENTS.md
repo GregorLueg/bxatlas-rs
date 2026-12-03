@@ -12,30 +12,38 @@ of cells on object storage (S3), selected remotely, materialised locally for
 analysis. This is high-performance code. Every byte read from the bucket and
 every request counts.
 
-Structure (shape A PoC in place, catalogue and materialise not yet):
+Structure (shape A PoC, atlas reads and materialise in place; catalogue
+not yet):
 
 - `src/`: the Rust core, crate `bxatlas-rs`, lib `bxatlas`.
   `manifest.rs` (experiment manifest), `ingest.rs` (v5 store or h5ad in,
   sharded experiment out; h5ad behind the `h5` feature), `remote.rs`
-  (cell reads over `object_store`, S3 behind the `cloud` feature, implements
-  `SingleCellReading`). Errors in `src/errors.rs`, one enum.
+  (cell and gene reads over `object_store`, S3 behind the `cloud` feature,
+  implements `SingleCellReading`), `atlas.rs` (many experiments as one over
+  the union gene space, `materialise` into a local bixverse store). Errors in
+  `src/errors.rs`, one enum.
 - `python/`: the PyO3 wrapper (`bxatlas._bxatlas`) and the thin `bxatlas`
-  Python package over it. Its own cargo workspace root, so a root
-  `cargo test` never compiles pyo3.
+  Python package over it (`Experiment`, `Atlas`, `ingest_h5ad`,
+  `materialise`). Python writes every parquet file with polars; Rust takes
+  no parquet dependency. Its own cargo workspace root, so a root `cargo test`
+  never compiles pyo3.
 - `benchmarks/`: fair comparisons against other storage, Zarr on S3 first.
   The protocol is in `benchmarks/README.md`. Read it before running anything.
 - `dev/`: design proposals and agent handovers, see `dev/README.md`. The
   current design under discussion is `dev/design-proposal.md`.
 - Upstream: `bixverse-sc-data` from crates.io (bixverse-rs) owns the v5
-  chunk codec and the local `SingleCells` store. Codec bugs get fixed there,
-  not patched over here. Until the release that carries `CellChunkIndex` is
-  on crates.io, both `Cargo.toml`s take it from GitHub, branch
-  `feat-bxatlas-seacell-fix` (pinned by `Cargo.lock`; `cargo update -p
-  bixverse-sc-data` to pick up new commits).
+  chunk codec, the local `SingleCells` store and the h5ad obs / var reader.
+  Codec bugs get fixed there, not patched over here. Both `Cargo.toml`s ask
+  for 0.13.1, which carries `CellChunkIndex::decode_gene_chunks` and is not
+  on crates.io yet. Until it is, an untracked `.cargo/config.toml` patches
+  `bixverse-sc-data` and `bixverse-sparse` to a local bixverse-rs checkout
+  on branch `feat-gene-chunk-index`, and the lockfiles record that path.
 
 The on-disk layout of an experiment, still open for discussion. Shape A
-(built) shards the cell-major counts into plain v5 stores; `obs.parquet`,
-`var.parquet` and `genes.bx` do not exist yet:
+(built) shards the cell-major counts into plain v5 stores. Genes are sorted
+by unversioned Ensembl id at ingest, so local gene `j` is row `j` of
+`var.parquet`. Manifest version 3 lists every object, parquet included, with
+size and xxh3:
 
 ```text
 <experiment>/
@@ -45,6 +53,11 @@ The on-disk layout of an experiment, still open for discussion. Shape A
   ms/<measurement>/cells/000000.bx, 000001.bx, ...
   ms/<measurement>/genes.bx
 ```
+
+A materialised store (`bxatlas.materialise`) is a plain local bixverse
+store over the union of the genes its experiments measured:
+`counts_cells.bin`, `counts_genes.bin`, `obs.parquet`, `var.parquet` and
+`presence.parquet` (which experiment measured which store gene).
 
 ## Commands
 

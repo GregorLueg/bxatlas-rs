@@ -293,46 +293,6 @@ fn file_xxh3(path: &Path) -> Result<u64, BxAtlasError> {
     }
 }
 
-/// Ingest the raw counts of an h5ad file into an experiment.
-///
-/// [`h5ad_to_store`] into a temporary store in `out_dir`, then
-/// [`ingest_store`].
-///
-/// ### Params
-///
-/// * `h5ad` - The h5ad file
-/// * `out_dir` - Experiment directory, created if missing
-/// * `cells_per_shard` - Cells per shard
-/// * `raw_slot` - Where the raw counts live
-/// * `cell_order` - See [`ingest_store`]
-/// * `gene_order` - See [`ingest_store`]
-///
-/// ### Returns
-///
-/// The manifest.
-#[cfg(feature = "h5")]
-pub fn ingest_h5ad(
-    h5ad: &Path,
-    out_dir: &Path,
-    cells_per_shard: usize,
-    raw_slot: bixverse_sc_data::h5::h5ad::RawDataSlot,
-    cell_order: Option<&[usize]>,
-    gene_order: Option<&[usize]>,
-) -> Result<Manifest, BxAtlasError> {
-    fs::create_dir_all(out_dir)?;
-    let tmp = out_dir.join(".ingest.bx");
-    h5ad_to_store(h5ad, &tmp, raw_slot)?;
-    let manifest = ingest_store(
-        &tmp.to_string_lossy(),
-        out_dir,
-        cells_per_shard,
-        cell_order,
-        gene_order,
-    );
-    fs::remove_file(&tmp)?;
-    manifest
-}
-
 /// Write the raw counts of an h5ad file as a local v5 cell store.
 ///
 /// Every cell and gene is kept (QC thresholds of zero), in h5ad order. CSR

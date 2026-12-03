@@ -6,6 +6,7 @@
 //! cells are sorted by the rank of their centroid.
 
 use bixverse_core::ml::clustering::k_means::k_means_clusters;
+use bixverse_sc::errors::ScErrors;
 use bixverse_sc::sc_processing::hvg::get_hvg_vst;
 use bixverse_sc::sc_processing::pca::{SingleCellPcaParams, pca_on_sc_sparse_stats};
 use bixverse_sc::sc_processing::utils_doublets::project_cell_chunks_with_stats;
@@ -24,6 +25,9 @@ const N_HVG: usize = 2_000;
 
 /// Principal components the cells are clustered on.
 const N_PCS: usize = 30;
+
+/// Principal components when the matrix has rank below [`N_PCS`].
+const N_PCS_FALLBACK: usize = 10;
 
 /// Loess span of the VST trend, the bixverse default.
 const LOESS_SPAN: f32 = 0.3;
@@ -83,16 +87,25 @@ pub fn auto_cell_order(
 
     let params = SingleCellPcaParams::default();
     let n_pcs = N_PCS.min(genes.len() - 1).min(n_fit - 1).max(1);
-    let (_, loadings, _, means, sds) = pca_on_sc_sparse_stats(
-        &counts.genes(),
-        &local,
-        &genes,
-        n_pcs,
-        &params,
-        None,
-        seed,
-        0,
-    )?;
+    let pca = |n_pcs| {
+        pca_on_sc_sparse_stats(
+            &counts.genes(),
+            &local,
+            &genes,
+            n_pcs,
+            &params,
+            None,
+            seed,
+            0,
+        )
+    };
+    // small or low-rank experiments: retry with fewer PCs
+    let (_, loadings, _, means, sds) = match pca(n_pcs) {
+        Err(ScErrors::PcaTooFewComponents { found, .. }) if n_pcs > N_PCS_FALLBACK => {
+            pca(N_PCS_FALLBACK.min(found).max(1))?
+        }
+        res => res?,
+    };
 
     let scores = project_all(&reader, &genes, &means, &sds, loadings.as_ref(), &params)?;
     let (centroids, assignment) =
@@ -228,37 +241,64 @@ fn chain_centroids(centroids: MatRef<'_, f32>) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
-    #[test]
-    fn test_auto_cell_order_groups_populations() {
+    /// Write 200 cells over 100 genes: even cells express genes 0..50, odd
+    /// cells genes 50..100.
+    ///
+    /// ### Params
+    ///
+    /// * `path` - Where to write the store
+    /// * `count` - Count of gene `g` in cell `c`
+    fn write_two_populations(path: &Path, count: impl Fn(usize, u32) -> u32) {
         use bixverse_sc_data::store::writer::CellGeneSparseWriter;
 
-        // even cells express genes 0..50, odd cells genes 50..100
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src.bx");
-        let (n_cells, n_genes) = (200, 100);
-        let mut w = CellGeneSparseWriter::new(&src, true, n_cells, n_genes, 1e4).unwrap();
-        for c in 0..n_cells {
+        let mut w = CellGeneSparseWriter::new(path, true, 200, 100, 1e4).unwrap();
+        for c in 0..200 {
             let base = if c % 2 == 0 { 0 } else { 50 };
             let genes: Vec<u32> = (base..base + 50).collect();
-            let counts: Vec<u32> = genes
-                .iter()
-                .map(|&g| 1 + (xxhash_rust::xxh3::xxh3_64(&[c as u8, g as u8]) % 13) as u32)
-                .collect();
+            let counts: Vec<u32> = genes.iter().map(|&g| count(c, g)).collect();
             w.write_cell_chunk(CsrCellChunk::from_data(&counts, &genes, c, 1e4, true))
                 .unwrap();
         }
         w.finalise().unwrap();
+    }
 
-        let order = auto_cell_order(&src.to_string_lossy(), Some(2), 42).unwrap();
-        let mut sorted = order.clone();
+    /// Assert that `order` permutes 200 cells into the two populations, each
+    /// in source order.
+    ///
+    /// ### Params
+    ///
+    /// * `order` - The cell order
+    fn assert_grouped(order: &[usize]) {
+        let mut sorted = order.to_vec();
         sorted.sort_unstable();
-        assert_eq!(sorted, (0..n_cells).collect::<Vec<_>>());
+        assert_eq!(sorted, (0..200).collect::<Vec<_>>());
         let parity: Vec<usize> = order.iter().map(|c| c % 2).collect();
         assert!(parity[..100].iter().all(|&p| p == parity[0]));
         assert!(parity[100..].iter().all(|&p| p != parity[0]));
-        // within a cluster cells keep their source order
         assert!(order[..100].is_sorted() && order[100..].is_sorted());
+    }
+
+    #[test]
+    fn test_auto_cell_order_groups_populations() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bx");
+        write_two_populations(&src, |c, g| {
+            1 + (xxhash_rust::xxh3::xxh3_64(&[c as u8, g as u8]) % 13) as u32
+        });
+        assert_grouped(&auto_cell_order(&src.to_string_lossy(), Some(2), 42).unwrap());
+    }
+
+    #[test]
+    fn test_auto_cell_order_low_rank_falls_back() {
+        // rank 26, below the 30 PCs asked for first
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bx");
+        write_two_populations(&src, |c, g| {
+            1 + (c as u32 * 31 + g * 17 + c as u32 * g) % 13
+        });
+        assert_grouped(&auto_cell_order(&src.to_string_lossy(), Some(2), 42).unwrap());
     }
 
     #[test]

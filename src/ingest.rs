@@ -1,10 +1,12 @@
 //! Ingest: a local v5 cell store or an h5ad file in, an experiment directory
-//! out (`manifest.json` plus `ms/rna/cells/<shard>.bx`).
+//! out (`manifest.json`, `ms/rna/cells/<shard>.bx` and the gene-major
+//! `ms/rna/genes.bx`).
 //!
 //! PoC: one measurement (`rna`), no obs / var, no bucket sort. Shards are
 //! re-encoded from decoded cells rather than copied as compressed chunks.
 
 use bixverse_sc_data::prelude::*;
+use bixverse_sc_data::store::gene_file::{GENE_FILE_BYTES_PER_NNZ, write_gene_file};
 use bixverse_sc_data::store::v5::v5_tail_start;
 use bixverse_sc_data::store::writer::{CellGeneSparseWriter, write_cell_chunks_parallel};
 use std::collections::BTreeMap;
@@ -12,8 +14,9 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
+use crate::atlas::DEFAULT_GENE_FILE_MEM_BYTES;
 use crate::errors::BxAtlasError;
-use crate::manifest::{MANIFEST_FILE, MANIFEST_VERSION, Manifest, Measurement, Shard};
+use crate::manifest::{GeneStore, MANIFEST_FILE, MANIFEST_VERSION, Manifest, Measurement, Shard};
 
 /// The only measurement the PoC writes.
 pub const RNA: &str = "rna";
@@ -21,10 +24,13 @@ pub const RNA: &str = "rna";
 /// Read buffer for hashing a finished shard.
 const HASH_BUF_BYTES: usize = 1 << 20;
 
-/// Split a local v5 cell store into shards of an experiment.
+/// Split a local v5 cell store into shards of an experiment, and write its
+/// gene-major copy.
 ///
 /// Shards are written one after the other; reading and encoding within a
-/// shard run in parallel. Memory holds one decoded shard at a time.
+/// shard run in parallel. Memory holds one decoded shard at a time. The gene
+/// store is built from `src` with [`DEFAULT_GENE_FILE_MEM_BYTES`] of phase
+/// buffers.
 ///
 /// ### Params
 ///
@@ -82,6 +88,21 @@ pub fn ingest_store(
         });
     }
 
+    let genes_rel = format!("ms/{RNA}/genes.bx");
+    let genes_path = out_dir.join(&genes_rel);
+    write_gene_file(
+        src,
+        &genes_path.to_string_lossy(),
+        Some(DEFAULT_GENE_FILE_MEM_BYTES / GENE_FILE_BYTES_PER_NNZ),
+        false,
+    )?;
+    let genes = GeneStore {
+        path: genes_rel,
+        size: fs::metadata(&genes_path)?.len(),
+        xxh3: format!("{:016x}", file_xxh3(&genes_path)?),
+        tail_start: v5_tail_start(&genes_path.to_string_lossy())?,
+    };
+
     let manifest = Manifest {
         format_version: MANIFEST_VERSION,
         n_cells: dims.total_cells,
@@ -92,6 +113,7 @@ pub fn ingest_store(
                 cells_per_shard,
                 target_size,
                 shards,
+                genes: Some(genes),
             },
         )]),
     };
@@ -231,6 +253,32 @@ pub(crate) mod tests {
             let p = out.join(&s.path);
             assert_eq!(fs::metadata(&p).unwrap().len(), s.size);
             assert_eq!(format!("{:016x}", file_xxh3(&p).unwrap()), s.xxh3);
+        }
+
+        // the gene store is the transpose of the source
+        let g = ms.genes.as_ref().unwrap();
+        let gp = out.join(&g.path);
+        assert_eq!(fs::metadata(&gp).unwrap().len(), g.size);
+        assert_eq!(format!("{:016x}", file_xxh3(&gp).unwrap()), g.xxh3);
+        assert_eq!(v5_tail_start(&gp.to_string_lossy()).unwrap(), g.tail_start);
+        let cells = ParallelSparseReader::new(&src.to_string_lossy())
+            .unwrap()
+            .read_cells_sparse::<u32>(&(0..25).collect::<Vec<_>>(), &DataLayerReturn::Raw)
+            .unwrap();
+        let genes = ParallelSparseReader::new(&gp.to_string_lossy())
+            .unwrap()
+            .read_genes_sparse::<u32>(&(0..9).collect::<Vec<_>>(), None, &DataLayerReturn::Raw)
+            .unwrap();
+        assert_eq!(genes.data.len(), cells.data.len());
+        for gene in 0..9 {
+            for k in genes.indptr[gene] as usize..genes.indptr[gene + 1] as usize {
+                let c = genes.indices[k] as usize;
+                let row = cells.indptr[c] as usize..cells.indptr[c + 1] as usize;
+                let pos = cells.indices[row.clone()]
+                    .binary_search(&(gene as u32))
+                    .unwrap();
+                assert_eq!(cells.data[row.start + pos], genes.data[k]);
+            }
         }
     }
 

@@ -28,6 +28,7 @@ from pathlib import Path
 import anndata as ad
 import click
 import numpy as np
+import polars as pl
 import scipy.sparse as sp
 from beartype import beartype
 
@@ -166,7 +167,12 @@ def main(
         dump = HERE / "results" / name / f"verify_{c}.npz"
         _read(cmd, url, work["rand_1"], endpoint, ["--out", str(dump)])
         got = sp.load_npz(dump)
-        if got.shape != want.shape or (got.astype(np.float64) != want).nnz:
+        expect = want
+        if c.startswith("bxatlas"):
+            # bxatlas stores genes sorted by id; var.parquet keeps the h5ad name
+            var = pl.read_parquet(HERE / "data" / name / c / "ms/rna/var.parquet")
+            expect = want[:, adata.var_names.get_indexer(var["var_index"].to_list())]
+        if got.shape != expect.shape or (got.astype(np.float64) != expect).nnz:
             raise SystemExit(f"{c}: 1 % subset differs from the h5ad")
     click.echo(f"verified {', '.join(contenders)} on the 1 % subset", err=True)
 

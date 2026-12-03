@@ -177,6 +177,7 @@ version = "0.1.0"
 dependencies = [
  "bixverse-sc-data",
  "bxatlas-rs",
+ "indexmap",
  "numpy",
  "pyo3",
 ]

@@ -2,6 +2,7 @@ from pathlib import Path
 
 import anndata as ad
 import numpy as np
+import polars as pl
 import pytest
 import scipy.sparse as sp
 
@@ -27,6 +28,12 @@ def _write(
     adata.write_h5ad(path)
 
 
+def _cols(exp: Path) -> list[int]:
+    """h5ad column of every experiment gene; var names are anndata's 0..n-1."""
+    var = pl.read_parquet(exp / "ms" / "rna" / "var.parquet")
+    return [int(v) for v in var["var_index"]]
+
+
 @pytest.mark.parametrize("fmt", ["csr", "csc"])
 def test_round_trip_every_cell(tmp_path: Path, fmt: str) -> None:
     x = _counts(1)
@@ -37,7 +44,9 @@ def test_round_trip_every_cell(tmp_path: Path, fmt: str) -> None:
     e = bxatlas.Experiment(tmp_path / "exp")
     assert (e.n_cells, e.n_genes) == (N_CELLS, N_GENES)
     got = e.read_cells(range(N_CELLS))
-    np.testing.assert_array_equal(got.toarray(), x.toarray())
+    np.testing.assert_array_equal(
+        got.toarray(), x.toarray()[:, _cols(tmp_path / "exp")]
+    )
 
 
 def test_subset_across_shards_with_repeats(tmp_path: Path) -> None:
@@ -46,7 +55,9 @@ def test_subset_across_shards_with_repeats(tmp_path: Path) -> None:
     bxatlas.ingest_h5ad(tmp_path / "in.h5ad", tmp_path / "exp", cells_per_shard=10)
     cells = [52, 9, 10, 0, 5, 10, 31]
     got = bxatlas.Experiment(tmp_path / "exp").read_cells(np.array(cells))
-    np.testing.assert_array_equal(got.toarray(), x[cells].toarray())
+    np.testing.assert_array_equal(
+        got.toarray(), x[cells].toarray()[:, _cols(tmp_path / "exp")]
+    )
 
 
 def test_layers_counts_slot(tmp_path: Path) -> None:
@@ -59,7 +70,9 @@ def test_layers_counts_slot(tmp_path: Path) -> None:
         raw_slot="layers.counts",
     )
     got = bxatlas.Experiment(tmp_path / "exp").read_cells(range(N_CELLS))
-    np.testing.assert_array_equal(got.toarray(), x.toarray())
+    np.testing.assert_array_equal(
+        got.toarray(), x.toarray()[:, _cols(tmp_path / "exp")]
+    )
 
 
 def test_bad_indices_and_missing_shard(tmp_path: Path) -> None:

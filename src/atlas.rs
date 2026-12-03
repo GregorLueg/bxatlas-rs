@@ -19,8 +19,9 @@ use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
 use crate::remote::{Experiment, gather_rows};
 
-/// Cells read and written per batch when materialising. Not tuned.
-const MATERIALISE_BATCH: usize = 10_000;
+/// Cells read and written per batch when materialising. Read memory scales
+/// with it; larger batches were no faster.
+const MATERIALISE_BATCH: usize = 1_000;
 
 /// Default phase buffer budget of the gene file build in [`materialise`],
 /// 2 GB.

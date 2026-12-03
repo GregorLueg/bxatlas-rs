@@ -42,12 +42,6 @@ From Gregor's session 4. Follows `2026-12-03-atlas-materialise-python.md`.
 2. Whether `fast_clusters` or anything else needs bixverse-rs changes, to
    go on `feat-gene-chunk-index` before the release.
 
-## Out of date
-
-- AGENTS.md: the `order` feature, `h5ad_to_store` and the split ingest
-  flow.
-- `dev/design-proposal.md` question 7 still says cell order is not built.
-
 ## Next step
 
 Decide 1, then score the chosen variant with `benchmarks/layout.py` at

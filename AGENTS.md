@@ -12,39 +12,47 @@ of cells on object storage (S3), selected remotely, materialised locally for
 analysis. This is high-performance code. Every byte read from the bucket and
 every request counts.
 
-Structure (shape A PoC, atlas reads and materialise in place; catalogue
-not yet):
+Structure (shape A PoC: ingest with cell order, atlas reads, materialise
+and a DuckLake catalogue):
 
 - `src/`: the Rust core, crate `bxatlas-rs`, lib `bxatlas`.
-  `manifest.rs` (experiment manifest), `ingest.rs` (v5 store or h5ad in,
-  sharded experiment out; h5ad behind the `h5` feature), `remote.rs`
-  (cell and gene reads over `object_store`, S3 behind the `cloud` feature,
-  implements `SingleCellReading`), `atlas.rs` (many experiments as one over
-  the union gene space, `materialise` into a local bixverse store). Errors in
-  `src/errors.rs`, one enum.
-- `python/`: the PyO3 wrapper (`bxatlas._bxatlas`) and the thin `bxatlas`
-  Python package over it (`Experiment`, `Atlas`, `ingest_h5ad`,
-  `materialise`). Python writes every parquet file with polars; Rust takes
-  no parquet dependency. Its own cargo workspace root, so a root `cargo test`
-  never compiles pyo3.
+  `manifest.rs` (experiment manifest), `ingest.rs` (`h5ad_to_store`
+  converts an h5ad to a local v5 store, behind the `h5` feature;
+  `ingest_store` permutes cells and genes if asked and writes the sharded
+  experiment), `order.rs` (data-driven cell order: HVG, PCA, k-means,
+  behind the `order` feature), `remote.rs` (cell and gene reads over
+  `object_store`, S3 behind the `cloud` feature, implements
+  `SingleCellReading`, counts requests and bytes), `atlas.rs` (many
+  experiments as one over the union gene space, `materialise` into a local
+  bixverse store). Errors in `src/errors.rs`, one enum.
+- `python/`: the PyO3 wrapper (`bxatlas._bxatlas`, built with `cloud`, `h5`
+  and `order`) and the thin `bxatlas` Python package over it (`Experiment`,
+  `Atlas`, `ingest_h5ad`, `materialise`, and `bxatlas.catalogue` behind the
+  `catalogue` extra). `ingest_h5ad` validates obs and var, picks the cell
+  order (`None`, a permutation, obs columns or `"auto"`) and writes obs and
+  var before Rust writes the manifest that hashes them. Python writes every
+  parquet file with polars; Rust takes no parquet dependency. Its own cargo
+  workspace root, so a root `cargo test` never compiles pyo3.
 - `benchmarks/`: fair comparisons against other storage, Zarr on S3 first.
   The protocol is in `benchmarks/README.md`. Read it before running anything.
 - `dev/`: design proposals and agent handovers, see `dev/README.md`. The
   current design under discussion is `dev/design-proposal.md`.
-- Upstream: `bixverse-sc-data` from crates.io (bixverse-rs) owns the v5
-  chunk codec, the local `SingleCells` store and the h5ad obs / var reader.
+- Upstream: bixverse-rs. `bixverse-sc-data` owns the v5 chunk codec, the
+  local `SingleCells` store and the h5ad obs / var reader; `bixverse-sc` and
+  `bixverse-core` (optional, `order` feature) the HVG, PCA and k-means.
   Codec bugs get fixed there, not patched over here. Both `Cargo.toml`s ask
   for 0.13.1, which carries `CellChunkIndex::decode_gene_chunks` and is not
   on crates.io yet. Until it is, a `[patch.crates-io]` in both `Cargo.toml`s
-  points `bixverse-sc-data` and `bixverse-sparse` at the bixverse-rs GitHub
-  branch `feat-gene-chunk-index`. Further upstream changes go on that branch,
-  one release for all of them.
+  points every bixverse crate at the bixverse-rs GitHub branch
+  `feat-gene-chunk-index`. Further upstream changes go on that branch, one
+  release for all of them.
 
 The on-disk layout of an experiment, still open for discussion. Shape A
 (built) shards the cell-major counts into plain v5 stores. Genes are sorted
 by unversioned Ensembl id at ingest, so local gene `j` is row `j` of
-`var.parquet`. Manifest version 3 lists every object, parquet included, with
-size and xxh3:
+`var.parquet`. Cells are stored in the order chosen at ingest and
+`obs.parquet` follows it. Manifest version 3 lists every object, parquet
+included, with size and xxh3:
 
 ```text
 <experiment>/
@@ -63,8 +71,8 @@ store over the union of the genes its experiments measured:
 ## Commands
 
 ```bash
-cargo build && cargo test
-cargo fmt --check && cargo clippy -- -D warnings
+cargo build && cargo test --features order
+cargo fmt --check && cargo clippy --features order --all-targets -- -D warnings
 
 cd python
 uv sync                           # environment, dev group included

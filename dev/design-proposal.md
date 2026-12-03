@@ -33,9 +33,9 @@ Carried over from the atlas-scale proposal:
   unversioned Ensembl ID. The atlas universe is the union plus a dataset x
   gene presence matrix, so "not measured" stays distinct from zero. Remap on
   read, never rewrite counts to change the feature space.
-- **Bucket order.** Sort cells at ingest by a coarse k-means bucket on a few
-  PCs, then by sample. Layout only changes speed, never correctness.
-  Per-fragment bucket histograms let the query skip fragments.
+- **Cell order.** Sort cells at ingest by user columns (cell type, then
+  sample) or, without labels, by a coarse k-means cluster on a few PCs.
+  Layout only changes speed, never correctness. No cluster id is stored.
 - **Fingerprints.** A content hash per fragment and per object. A missing or
   mismatched fragment is an error, never zeros.
 
@@ -50,7 +50,7 @@ map). The v5 container (`store/v5.rs`) is now the starting point.
   manifest.json              format version, n_cells, measurements, every
                              object with byte size and xxh3 hash, snapshot id
   obs.parquet                one row per cell: global cell id, sample, donor,
-                             QC metrics, annotations, Cell Ontology id, bucket
+                             QC metrics, annotations, Cell Ontology id
   ms/<measurement>/          one per modality (RNA, ADT, ATAC)
     var.parquet              Ensembl id, symbol, Ensembl release
     cells.bx                 cell-major counts, fragmented (shape A:
@@ -62,10 +62,11 @@ Built so far (manifest version 3): h5ad ingest writes `obs.parquet` as the
 h5ad obs in cell order (index as `cell_id`, categoricals as strings) and
 `var.parquet` as `gene_id` (unversioned Ensembl id, ascending, unique),
 `var_index` (the h5ad var name) and the other var columns. Counts are
-reordered to match, so local gene `j` is var row `j`. No harmonised columns,
-bucket or Ensembl release yet. Readers fetch each table whole through the
-experiment's object store (`Experiment::read_table`) and check size and xxh3
-before polars parses it.
+reordered to match, so local gene `j` is var row `j`. Cells and obs rows
+follow the cell order chosen at ingest (section 6, question 7). No
+harmonised columns or Ensembl release yet. Readers fetch each table whole
+through the experiment's object store (`Experiment::read_table`) and check
+size and xxh3 before polars parses it.
 
 The manifest is the only thing a reader must fetch to know what exists. No
 bucket listing, ever: listing is slow and eventually consistent on some
@@ -245,7 +246,7 @@ Rules:
 - Every contender at its own documented best settings, plus one run with
   matched codec and chunk size so codec and layout effects separate.
 - Cell order is part of the setup: run Zarr both in its native order and in
-  our bucket order, otherwise we measure the sort, not the format.
+  our ingest order, otherwise we measure the sort, not the format.
 - MinIO locally for development. Reported numbers only from real S3.
 - Quiet machine, per `AGENTS.md`.
 
@@ -253,7 +254,7 @@ Workloads:
 
 1. Open: time and bytes until the first cell can be read.
 2. Random cell subsets: 0.1, 1 and 10 % of cells.
-3. Contiguous selection: one cell type under bucket order.
+3. Contiguous selection: one cell type under a cell type order.
 4. Gene slice: 1 gene, a 200-gene signature.
 5. Full scan throughput.
 6. Ingest time from h5ad.
@@ -269,11 +270,14 @@ peak memory. Every table states machine, region, dataset and versions.
 4. Library size over native genes or over the analysis universe.
 5. Ontology IDs mandatory at ingest, or allowed missing.
 6. Feather or parquet for the materialised local obs.
-7. Decided 2026-12-03: cell sort key at ingest is user provided (e.g. cell
-   type then sample); without one, PCA on a subset, project the rest, k-means,
-   sort by cluster. Ingest becomes two passes, accepted. Upper bound on the
-   gain at 972k cells: contiguous 1 % reads in 0.07 s against 1.52 s random;
-   a real cell type query is several runs per experiment, not one.
+7. Built 2026-12-03: `ingest_h5ad(cell_order=...)` takes obs columns (e.g.
+   cell type then sample), a permutation, or `"auto"`: HVG and 30 PCs on
+   50k evenly spaced cells, every cell projected, k-means (k = 32), centroids
+   chained by nearest neighbour, source order within a cluster. Layout
+   scores at 300k (`dev/bench-2026-12-03-cell-order-300k.md`): auto reads
+   4286 MB summed over cell types against 6834 source order and 1011 for a
+   cell type sort, and keeps samples nearly local. Open: rare cell types
+   gain nothing under auto at any k.
 8. Small experiments make tiny shards and request-bound reads. Unmeasured.
 9. Answered 2026-12-03 (duckdb 2.0.1): `ducklake_add_data_files` registers
    existing parquet in place, but `ducklake_rewrite_data_files` plus

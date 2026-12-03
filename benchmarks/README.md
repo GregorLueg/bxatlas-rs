@@ -12,6 +12,8 @@ benchmarks/
   make_subset.py      counts-only random cell subset of a real h5ad
   prepare.py          h5ad -> bxatlas, anndata Zarr, TileDB-SOMA; upload
   run.py              verify every contender, then time every workload
+  layout.py           score cell orders by what a selection would read,
+                      no ingest and no reads
   <contender>/read.py one reader per contender: bxatlas, zarr, tiledb
   tiledb/write.py     h5ad -> TileDB-SOMA, called by prepare.py
   data/               inputs, built contenders and the MinIO data dir,

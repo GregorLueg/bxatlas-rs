@@ -34,11 +34,13 @@ class Atlas:
         self, cells: np.ndarray, out_dir: Path, gene_file_mem_bytes: int | None
     ) -> np.ndarray: ...
 
-def ingest_h5ad(
-    h5ad: Path,
+def h5ad_to_store(h5ad: Path, dst: Path, raw_slot: str) -> None: ...
+def auto_cell_order(src: Path, n_clusters: int | None, seed: int) -> np.ndarray: ...
+def ingest_store(
+    src: Path,
     out_dir: Path,
     cells_per_shard: int,
-    raw_slot: str,
+    cell_order: np.ndarray | None,
     gene_order: np.ndarray | None,
 ) -> str: ...
 def read_h5ad_frame(

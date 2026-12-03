@@ -86,3 +86,52 @@ def test_bad_indices_and_missing_shard(tmp_path: Path) -> None:
     (tmp_path / "exp" / "ms" / "rna" / "cells" / "000002.bx").unlink()
     with pytest.raises(RuntimeError):
         e.read_cells([25])
+
+
+@pytest.mark.parametrize("mode", ["columns", "array", "auto"])
+def test_cell_order(tmp_path: Path, mode: str) -> None:
+    x = _counts(5)
+    group = [f"g{i % 3}" for i in range(N_CELLS)]
+    adata = ad.AnnData(X=x, obs={"group": group})
+    adata.write_h5ad(tmp_path / "in.h5ad")
+    match mode:
+        case "columns":
+            order = ["group"]
+        case "array":
+            order = np.random.default_rng(0).permutation(N_CELLS)
+        case _:
+            order = "auto"
+    bxatlas.ingest_h5ad(
+        tmp_path / "in.h5ad", tmp_path / "exp", cells_per_shard=10, cell_order=order
+    )
+
+    obs = pl.read_parquet(tmp_path / "exp" / "obs.parquet")
+    rows = [int(c) for c in obs["cell_id"]]
+    assert sorted(rows) == list(range(N_CELLS))
+    if mode == "columns":
+        assert obs["group"].is_sorted()
+    if isinstance(order, np.ndarray):
+        assert rows == order.tolist()
+    got = bxatlas.Experiment(tmp_path / "exp").read_cells(range(N_CELLS))
+    np.testing.assert_array_equal(
+        got.toarray(), x[rows].toarray()[:, _cols(tmp_path / "exp")]
+    )
+
+
+def test_cell_order_rejects_bad_input(tmp_path: Path) -> None:
+    _write(tmp_path / "in.h5ad", _counts(6))
+    with pytest.raises(ValueError, match="list"):
+        bxatlas.ingest_h5ad(
+            tmp_path / "in.h5ad", tmp_path / "a", cells_per_shard=10, cell_order="x"
+        )
+    with pytest.raises(ValueError, match="no columns"):
+        bxatlas.ingest_h5ad(
+            tmp_path / "in.h5ad", tmp_path / "b", cells_per_shard=10, cell_order=["x"]
+        )
+    with pytest.raises(ValueError, match="permutation"):
+        bxatlas.ingest_h5ad(
+            tmp_path / "in.h5ad",
+            tmp_path / "c",
+            cells_per_shard=10,
+            cell_order=np.zeros(N_CELLS, dtype=np.int64),
+        )

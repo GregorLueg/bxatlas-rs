@@ -9,4 +9,6 @@ pub mod atlas;
 pub mod errors;
 pub mod ingest;
 pub mod manifest;
+#[cfg(feature = "order")]
+pub mod order;
 pub mod remote;

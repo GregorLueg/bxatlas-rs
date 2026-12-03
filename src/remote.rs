@@ -810,7 +810,7 @@ mod tests {
         let src = dir.path().join("src.bx");
         write_source(&src, n_cells, 13);
         let out = dir.path().join("exp");
-        ingest_store(&src.to_string_lossy(), &out, cps, None).unwrap();
+        ingest_store(&src.to_string_lossy(), &out, cps, None, None).unwrap();
         (dir, src.to_string_lossy().into_owned(), out)
     }
 
@@ -918,7 +918,7 @@ mod tests {
         let out = dir.path().join("exp");
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join(OBS_FILE), b"parquet bytes").unwrap();
-        ingest_store(&src.to_string_lossy(), &out, 2, None).unwrap();
+        ingest_store(&src.to_string_lossy(), &out, 2, None, None).unwrap();
 
         let e = Experiment::open(&out.to_string_lossy()).unwrap();
         let obs = e.manifest().obs.clone().unwrap();

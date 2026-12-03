@@ -301,35 +301,80 @@ impl Atlas {
     }
 }
 
-/// Ingest the raw counts of an h5ad file into an experiment directory.
+/// Write the raw counts of an h5ad file as a local v5 cell store.
 ///
 /// ### Params
 ///
 /// * `h5ad` - The h5ad file
+/// * `dst` - Store to write
+/// * `raw_slot` - `"X"`, `"raw"` or `"layers.counts"`
+#[pyfunction]
+fn h5ad_to_store(py: Python<'_>, h5ad: PathBuf, dst: PathBuf, raw_slot: &str) -> PyResult<()> {
+    let slot = parse_raw_slot(raw_slot)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown raw slot '{raw_slot}'")))?;
+    py.detach(|| bxatlas::ingest::h5ad_to_store(&h5ad, &dst, slot))
+        .map_err(to_py)
+}
+
+/// Order the cells of a local v5 store by expression.
+///
+/// ### Params
+///
+/// * `src` - The store
+/// * `n_clusters` - k-means centroids, `None` for `ceil(sqrt(n_cells))`
+/// * `seed` - Seed for the PCA and k-means
+///
+/// ### Returns
+///
+/// Source cell of every output cell.
+#[pyfunction]
+fn auto_cell_order<'py>(
+    py: Python<'py>,
+    src: PathBuf,
+    n_clusters: Option<usize>,
+    seed: usize,
+) -> PyResult<Bound<'py, PyArray1<usize>>> {
+    let order = py
+        .detach(|| bxatlas::order::auto_cell_order(&src.to_string_lossy(), n_clusters, seed))
+        .map_err(to_py)?;
+    Ok(order.into_pyarray(py))
+}
+
+/// Ingest a local v5 cell store into an experiment directory.
+///
+/// ### Params
+///
+/// * `src` - The store
 /// * `out_dir` - Experiment directory
 /// * `cells_per_shard` - Cells per shard
-/// * `raw_slot` - `"X"`, `"raw"` or `"layers.counts"`
-/// * `gene_order` - h5ad gene of every experiment gene, or `None` for the
-///   h5ad order
+/// * `cell_order` - Source cell of every experiment cell, or `None` for the
+///   source order
+/// * `gene_order` - Source gene of every experiment gene, or `None` for the
+///   source order
 ///
 /// ### Returns
 ///
 /// The manifest as JSON.
 #[pyfunction]
-fn ingest_h5ad(
+fn ingest_store(
     py: Python<'_>,
-    h5ad: PathBuf,
+    src: PathBuf,
     out_dir: PathBuf,
     cells_per_shard: usize,
-    raw_slot: &str,
+    cell_order: Option<PyReadonlyArray1<'_, i64>>,
     gene_order: Option<PyReadonlyArray1<'_, i64>>,
 ) -> PyResult<String> {
-    let slot = parse_raw_slot(raw_slot)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown raw slot '{raw_slot}'")))?;
-    let order = gene_order.map(|o| to_usize(&o, "gene")).transpose()?;
+    let cells = cell_order.map(|o| to_usize(&o, "cell")).transpose()?;
+    let genes = gene_order.map(|o| to_usize(&o, "gene")).transpose()?;
     let m = py
         .detach(|| {
-            bxatlas::ingest::ingest_h5ad(&h5ad, &out_dir, cells_per_shard, slot, order.as_deref())
+            bxatlas::ingest::ingest_store(
+                &src.to_string_lossy(),
+                &out_dir,
+                cells_per_shard,
+                cells.as_deref(),
+                genes.as_deref(),
+            )
         })
         .map_err(to_py)?;
     Ok(String::from_utf8(m.to_json().map_err(to_py)?).expect("serde_json writes UTF-8"))
@@ -401,7 +446,9 @@ fn _bxatlas(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<Experiment>()?;
     m.add_class::<Atlas>()?;
-    m.add_function(wrap_pyfunction!(ingest_h5ad, m)?)?;
+    m.add_function(wrap_pyfunction!(auto_cell_order, m)?)?;
+    m.add_function(wrap_pyfunction!(h5ad_to_store, m)?)?;
+    m.add_function(wrap_pyfunction!(ingest_store, m)?)?;
     m.add_function(wrap_pyfunction!(read_h5ad_frame, m)?)?;
     Ok(())
 }

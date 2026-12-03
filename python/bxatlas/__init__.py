@@ -13,7 +13,9 @@ from beartype import beartype
 from ._bxatlas import Atlas as _Atlas
 from ._bxatlas import Experiment as _Experiment
 from ._bxatlas import __version__
-from ._bxatlas import ingest_h5ad as _ingest_h5ad
+from ._bxatlas import auto_cell_order as _auto_cell_order
+from ._bxatlas import h5ad_to_store as _h5ad_to_store
+from ._bxatlas import ingest_store as _ingest_store
 from ._bxatlas import read_h5ad_frame as _read_h5ad_frame
 
 __all__ = ["Atlas", "Experiment", "__version__", "ingest_h5ad", "materialise"]
@@ -317,14 +319,17 @@ def ingest_h5ad(
     cells_per_shard: int,
     raw_slot: Literal["X", "raw", "layers.counts"] = "X",
     gene_id_column: str | None = None,
+    cell_order: Literal["auto"] | Sequence[str] | np.ndarray | None = None,
+    n_clusters: int | None = None,
+    seed: int = 42,
 ) -> dict[str, Any]:
     """Ingest an h5ad file into an experiment directory.
 
     Keeps every cell and gene. CSR and CSC `X` are supported, dense is not.
     Genes are stored sorted by unversioned Ensembl id (`gene_id`), so column
-    `j` of a read is row `j` of `ms/rna/var.parquet`. Cells keep their h5ad
-    order in `obs.parquet`. Categorical columns are stored as strings, and
-    columns bixverse cannot decode are left out.
+    `j` of a read is row `j` of `ms/rna/var.parquet`. Cells are stored in
+    `cell_order`, and `obs.parquet` follows it. Categorical columns are stored
+    as strings, and columns bixverse cannot decode are left out.
 
     Args:
         h5ad: The h5ad file.
@@ -333,13 +338,22 @@ def ingest_h5ad(
         raw_slot: Where the raw counts live.
         gene_id_column: var column holding the Ensembl ids, or `None` for the
             var index. The var index is kept as `var_index` either way.
+        cell_order: `None` keeps the h5ad order. A list of obs columns sorts
+            by them (stable, nulls last), e.g. cell type then sample. An
+            integer array gives the h5ad row of every stored cell. `"auto"`
+            clusters the cells by expression (HVG, PCA, k-means) and stores
+            similar clusters next to each other.
+        n_clusters: k-means centroids for `"auto"`, `None` for
+            `ceil(sqrt(n_cells))`.
+        seed: Seed for `"auto"`.
 
     Returns:
         The manifest.
 
     Raises:
         ValueError: If the gene ids are missing, not strings, or not unique
-            once the version is stripped.
+            once the version is stripped, if a sort column is not in obs, or if
+            the cell order is not a permutation of the h5ad rows.
     """
     h5ad = Path(h5ad)
     out = Path(out_dir)
@@ -353,13 +367,39 @@ def ingest_h5ad(
         raise ValueError(f"gene ids in '{source}' are missing or not unique")
     var = var.select(gene_id, pl.exclude("gene_id"))
 
-    order = var["gene_id"].arg_sort().to_numpy().astype(np.int64)
-    out.joinpath(VAR_FILE).parent.mkdir(parents=True, exist_ok=True)
-    obs.write_parquet(out / OBS_FILE)
-    var[order].write_parquet(out / VAR_FILE)
+    gene_order = var["gene_id"].arg_sort().to_numpy().astype(np.int64)
     # an already sorted var skips the reorder pass
-    keep = bool(np.all(order == np.arange(order.size)))
-    manifest = _ingest_h5ad(
-        h5ad, out, cells_per_shard, raw_slot, None if keep else order
-    )
+    if np.all(gene_order == np.arange(gene_order.size)):
+        gene_order = None
+    out.joinpath(VAR_FILE).parent.mkdir(parents=True, exist_ok=True)
+    tmp = out / ".ingest.bx"
+    _h5ad_to_store(h5ad, tmp, raw_slot)
+    try:
+        # the array case goes first: `== "auto"` on an array is elementwise
+        match cell_order:
+            case np.ndarray():
+                cells = cell_order.astype(np.int64)
+            case None:
+                cells = None
+            case "auto":
+                cells = _auto_cell_order(tmp, n_clusters, seed).astype(np.int64)
+            case str():
+                raise ValueError("pass sort columns as a list, e.g. ['cell_type']")
+            case _:
+                missing = [c for c in cell_order if c not in obs.columns]
+                if missing:
+                    raise ValueError(f"obs has no columns {missing}")
+                cols = list(cell_order)
+                cells = (
+                    obs.with_row_index("_row")
+                    .sort(cols, nulls_last=True, maintain_order=True)["_row"]
+                    .to_numpy()
+                    .astype(np.int64)
+                )
+        # the manifest hashes both tables, so they go first
+        (obs if cells is None else obs[cells]).write_parquet(out / OBS_FILE)
+        (var if gene_order is None else var[gene_order]).write_parquet(out / VAR_FILE)
+        manifest = _ingest_store(tmp, out, cells_per_shard, cells, gene_order)
+    finally:
+        tmp.unlink(missing_ok=True)
     return json.loads(manifest)

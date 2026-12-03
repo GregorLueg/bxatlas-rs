@@ -276,6 +276,39 @@ impl Experiment {
     where
         T: BixverseNumeric + FromPrimitive,
     {
+        let (index, bytes) = self.fetch_genes(genes)?;
+        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
+        Ok(index.decode_genes(genes, &slices, cells_to_keep, data_layer)?)
+    }
+
+    /// Read genes from the gene-major copy as one chunk each, both layers,
+    /// over all cells.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices, in output order; repeats allowed
+    ///
+    /// ### Returns
+    ///
+    /// One chunk per entry of `genes`, or the errors of [`Self::read_genes`].
+    pub fn read_gene_chunks(&self, genes: &[usize]) -> Result<Vec<CscGeneChunk>, BxAtlasError> {
+        let (index, bytes) = self.fetch_genes(genes)?;
+        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
+        Ok(index.decode_gene_chunks(genes, &slices)?)
+    }
+
+    /// Fetch the chunks of some genes, loading the gene store's header and
+    /// tail on first use.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices
+    ///
+    /// ### Returns
+    ///
+    /// The gene store's index and one buffer per entry of `genes`, or an
+    /// error for an experiment without a gene store or a gene out of range.
+    fn fetch_genes(&self, genes: &[usize]) -> Result<(&CellChunkIndex, Vec<Bytes>), BxAtlasError> {
         let ms = self.manifest.measurement(RNA)?;
         let Some(store) = ms.genes.as_ref() else {
             return Err(BxAtlasError::InvalidArgument(
@@ -303,8 +336,7 @@ impl Experiment {
             .collect::<Result<Vec<_>, _>>()?;
         let path = object_path(&self.root, &store.path)?;
         let bytes = self.rt.block_on(self.store.get_ranges(&path, &ranges))?;
-        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
-        Ok(index.decode_genes(genes, &slices, cells_to_keep, data_layer)?)
+        Ok((index, bytes))
     }
 
     /// Fetch the chunks of some cells of a loaded shard.
@@ -459,39 +491,6 @@ pub(crate) fn to_sc(e: BxAtlasError) -> ScDataErrors {
     }
 }
 
-/// Split a CSC with both layers into gene chunks.
-///
-/// ### Params
-///
-/// * `csc` - Raw counts in `data`, normalised in `data_2`, one column per
-///   entry of `genes`
-/// * `genes` - Original index of every column
-///
-/// ### Returns
-///
-/// One chunk per column.
-pub(crate) fn csc_to_chunks(
-    csc: &CompressedSparseData2<u32, f32>,
-    genes: &[usize],
-) -> Vec<CscGeneChunk> {
-    let norm = csc.data_2.as_deref().unwrap_or(&[]);
-    genes
-        .par_iter()
-        .enumerate()
-        .map(|(col, &gene)| {
-            let span = csc.indptr[col] as usize..csc.indptr[col + 1] as usize;
-            CscGeneChunk {
-                data_raw: RawCounts::from_u32_auto(&csc.data[span.clone()]),
-                data_norm: norm.get(span.clone()).unwrap_or(&[]).to_vec(),
-                nnz: span.len(),
-                indices: csc.indices[span].to_vec(),
-                original_index: gene,
-                to_keep: true,
-            }
-        })
-        .collect()
-}
-
 /// Split a raw count CSR into cell chunks, the normalised layer derived as
 /// log-CPM against `target`.
 ///
@@ -541,10 +540,7 @@ impl SingleCellReading for Experiment {
 
     /// Read genes as chunks from the gene-major copy.
     fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
-        let csc = self
-            .read_genes::<u32>(indices, None, &DataLayerReturn::BothLayers)
-            .map_err(to_sc)?;
-        Ok(csc_to_chunks(&csc, indices))
+        self.read_gene_chunks(indices).map_err(to_sc)
     }
 
     fn read_cells_sparse<T>(

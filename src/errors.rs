@@ -35,6 +35,20 @@ pub enum BxAtlasError {
         n_cells: usize,
     },
 
+    /// An object whose size or xxh3 differs from its manifest entry.
+    #[error("Object {0} does not match its manifest entry")]
+    ObjectMismatch(String),
+
+    /// Error from the bixverse single cell methods (HVG, PCA).
+    #[cfg(feature = "order")]
+    #[error(transparent)]
+    Sc(#[from] bixverse_sc::errors::ScErrors),
+
+    /// k-means failed.
+    #[cfg(feature = "order")]
+    #[error("Clustering error: {0}")]
+    Clustering(String),
+
     /// An argument that is invalid before any I/O happens.
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),

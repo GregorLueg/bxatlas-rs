@@ -26,6 +26,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -33,6 +34,7 @@ from pathlib import Path
 import anndata as ad
 import click
 import numpy as np
+import polars as pl
 import scipy.sparse as sp
 from beartype import beartype
 
@@ -56,17 +58,22 @@ def _traced(cmd: list[str], url: str, cells: Path, env: dict[str, str]) -> dict:
     Returns the reader's JSON plus the S3 calls it made and the bytes the
     server sent for them.
     """
-    trace = subprocess.Popen(
-        ["mc", "admin", "trace", "--json", "bench"],
-        env={**os.environ, **MC_ENV},
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(TRACE_SETTLE_S)
-    r = _read(cmd, url, cells, env)
-    time.sleep(TRACE_SETTLE_S)
-    trace.terminate()
-    calls = [json.loads(line) for line in trace.communicate()[0].splitlines()]
+    # To a file, not a pipe: a pipe nobody drains during the run fills at
+    # 64 KiB (~170 calls), mc blocks and MinIO drops the rest of the trace.
+    with tempfile.TemporaryFile("w+") as log:
+        trace = subprocess.Popen(
+            ["mc", "admin", "trace", "--json", "bench"],
+            env={**os.environ, **MC_ENV},
+            stdout=log,
+            text=True,
+        )
+        time.sleep(TRACE_SETTLE_S)
+        r = _read(cmd, url, cells, env)
+        time.sleep(TRACE_SETTLE_S)
+        trace.terminate()
+        trace.wait()
+        log.seek(0)
+        calls = [json.loads(line) for line in log]
     calls = [c for c in calls if c.get("type") == "S3"]
     return r | {
         "requests": len(calls),
@@ -189,7 +196,12 @@ def main(
         dump = HERE / "results" / name / f"verify_{c}.npz"
         _read(cmd, url, work["rand_1"], env, ["--out", str(dump)])
         got = sp.load_npz(dump)
-        if got.shape != want.shape or (got.astype(np.float64) != want).nnz:
+        expect = want
+        if c.startswith("bxatlas"):
+            # bxatlas stores genes sorted by id; var.parquet keeps the h5ad name
+            var = pl.read_parquet(HERE / "data" / name / c / "ms/rna/var.parquet")
+            expect = want[:, adata.var_names.get_indexer(var["var_index"].to_list())]
+        if got.shape != expect.shape or (got.astype(np.float64) != expect).nnz:
             raise SystemExit(f"{c}: 1 % subset differs from the h5ad")
     click.echo(f"verified {', '.join(contenders)} on the 1 % subset", err=True)
 

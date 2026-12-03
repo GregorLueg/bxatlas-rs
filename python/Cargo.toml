@@ -15,10 +15,11 @@ name = "_bxatlas"
 crate-type = ["cdylib"]
 
 [dependencies]
-bxatlas-rs = { path = "..", features = ["cloud", "h5"] }
+bxatlas-rs = { path = "..", features = ["cloud", "h5", "order"] }
 # Same source as the root Cargo.toml. hdf5-static builds libhdf5 from source
 # (needs cmake), so neither CI runners nor wheel users need HDF5 installed.
-bixverse-sc-data = { version = "0.13.0", default-features = false, features = ["h5", "hdf5-static"] }
+bixverse-sc-data = { version = "0.13.1", default-features = false, features = ["h5", "hdf5-static"] }
+indexmap = "2.14.2"
 numpy = "0.29"
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 
@@ -29,3 +30,11 @@ panic = "unwind"
 
 [profile.dev]
 opt-level = 2
+
+# Until bixverse-sc-data 0.13.1 is on crates.io.
+[patch.crates-io]
+bixverse-core = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }
+bixverse-methods = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }
+bixverse-sc = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }
+bixverse-sc-data = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }
+bixverse-sparse = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }

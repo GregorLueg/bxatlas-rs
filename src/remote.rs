@@ -3,11 +3,11 @@
 //!
 //! Opening fetches `manifest.json` and nothing else. The first read that
 //! touches a shard fetches its header and tail (two ranged GETs) and keeps the
-//! chunk offsets. A read then fetches the chunks it needs, coalesced the way
-//! `object_store` does by default (ranges less than 1 MiB apart become one
-//! request, gap included), and decodes them with the bixverse codec. Every
-//! request and the bytes it returned are counted, see [`IoStats`]. The API is
-//! synchronous; a private tokio runtime drives the requests.
+//! chunk offsets. A read then fetches the chunks it needs, nearby ranges
+//! merged and long spans split (see [`get_ranges_split`]), and decodes them
+//! with the bixverse codec. Every request and the bytes it returned are
+//! counted, see [`IoStats`]. The API is synchronous; a process-wide tokio
+//! runtime drives the requests.
 
 use bixverse_sc_data::prelude::*;
 use bixverse_sc_data::store::chunk_index::CellChunkIndex;
@@ -18,18 +18,56 @@ use futures::{StreamExt, TryStreamExt, stream};
 use indexmap::IndexSet;
 use num_traits::FromPrimitive;
 use object_store::path::Path as ObjectPath;
-use object_store::{OBJECT_STORE_COALESCE_DEFAULT, ObjectStore, ObjectStoreExt, coalesce_ranges};
+use object_store::{ObjectStore, ObjectStoreExt};
+use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
-use crate::manifest::{MANIFEST_FILE, Manifest};
+use crate::manifest::{MANIFEST_FILE, Manifest, Table};
 
-/// Shards fetched at the same time. Each shard request is itself split into
-/// up to ten parallel range requests by `object_store`. Not tuned.
+/// Shards fetched at the same time, each with up to [`GET_CONCURRENCY`] GETs
+/// of its own. Not tuned.
 const SHARD_CONCURRENCY: usize = 16;
+
+/// Gene chunk ranges closer than this share one GET. `object_store` merges
+/// up to 1 MB apart, which on a scattered gene list sends mostly gaps.
+const GENE_COALESCE_GAP: u64 = 64 * 1024;
+
+/// Cell chunk ranges closer than this share one GET, as `object_store`
+/// merges them. Cells are small and dense, so a cell subset leaves gaps of a
+/// few tens of KB; a smaller gap multiplied GETs and cost time on MinIO.
+const CELL_COALESCE_GAP: u64 = 1024 * 1024;
+
+/// Longest GET; longer merged spans are split so they stream in parallel.
+const MAX_GET: u64 = 8 * 1024 * 1024;
+
+/// GETs in flight per object. A scattered gene list (HVG pass 2) turns into
+/// hundreds of small GETs, so latency, not bandwidth, sets it.
+const GET_CONCURRENCY: usize = 64;
+
+/// Drives the requests behind the synchronous API, shared by every
+/// experiment in the process: one worker pool, not one per experiment.
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// The shared runtime, built on first use.
+///
+/// ### Returns
+///
+/// The runtime, or the IO error from building it.
+fn runtime() -> Result<&'static tokio::runtime::Runtime, BxAtlasError> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // a concurrent first call may have won; its runtime is as good
+    let _ = RUNTIME.set(rt);
+    Ok(RUNTIME.get().expect("set above"))
+}
 
 /// Requests made and bytes received by one [`Experiment`] since it was opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +76,27 @@ pub struct IoStats {
     pub requests: u64,
     /// Body bytes those requests returned, coalescing gaps included.
     pub bytes: u64,
+}
+
+/// Running [`IoStats`], shared with the readahead task.
+#[derive(Default)]
+struct IoCounters {
+    /// Successful GET requests so far.
+    requests: AtomicU64,
+    /// Body bytes received so far.
+    bytes: AtomicU64,
+}
+
+impl IoCounters {
+    /// Count one successful GET.
+    ///
+    /// ### Params
+    ///
+    /// * `body` - What it returned
+    fn add(&self, body: &Bytes) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+    }
 }
 
 /// An experiment opened for reading.
@@ -50,12 +109,29 @@ pub struct Experiment {
     manifest: Manifest,
     /// Chunk offsets per shard of the `rna` measurement, filled on first use.
     shards: Vec<OnceLock<CellChunkIndex>>,
-    /// Drives the requests behind the synchronous API.
-    rt: tokio::runtime::Runtime,
-    /// Successful GET requests so far.
-    requests: AtomicU64,
-    /// Body bytes received so far.
-    bytes: AtomicU64,
+    /// Chunk offsets of the gene store, filled on first use.
+    genes: OnceLock<CellChunkIndex>,
+    /// Gene chunks fetched ahead of the next read: the genes and the pending
+    /// fetch, see [`Self::read_gene_chunks`].
+    readahead: Mutex<Option<GeneReadahead>>,
+    /// The shared runtime, see [`runtime`].
+    rt: &'static tokio::runtime::Runtime,
+    /// Every GET so far, see [`Self::io_stats`].
+    io: Arc<IoCounters>,
+}
+
+/// Genes fetched ahead, and the fetch behind them.
+type GeneReadahead = (
+    Vec<usize>,
+    tokio::task::JoinHandle<Result<Vec<Bytes>, BxAtlasError>>,
+);
+
+impl Drop for Experiment {
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.readahead.get_mut().ok().and_then(Option::take) {
+            h.abort();
+        }
+    }
 }
 
 impl Experiment {
@@ -71,12 +147,12 @@ impl Experiment {
     ///
     /// The experiment, or an error for a missing or invalid manifest.
     pub fn open(url: &str) -> Result<Self, BxAtlasError> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = runtime()?;
         let (store, root) = store_for(url)?;
         let path = object_path(&root, MANIFEST_FILE)?;
         let bytes = rt.block_on(async { store.get(&path).await?.bytes().await })?;
+        let io = IoCounters::default();
+        io.add(&bytes);
         let manifest = Manifest::from_json(&bytes)?;
         let n_shards = manifest.measurement(RNA)?.shards.len();
         Ok(Self {
@@ -84,9 +160,10 @@ impl Experiment {
             root,
             manifest,
             shards: (0..n_shards).map(|_| OnceLock::new()).collect(),
+            genes: OnceLock::new(),
+            readahead: Mutex::new(None),
             rt,
-            requests: AtomicU64::new(1),
-            bytes: AtomicU64::new(bytes.len() as u64),
+            io: Arc::new(io),
         })
     }
 
@@ -97,8 +174,8 @@ impl Experiment {
     /// The counts since [`Self::open`], the manifest fetch included.
     pub fn io_stats(&self) -> IoStats {
         IoStats {
-            requests: self.requests.load(Ordering::Relaxed),
-            bytes: self.bytes.load(Ordering::Relaxed),
+            requests: self.io.requests.load(Ordering::Relaxed),
+            bytes: self.io.bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -109,6 +186,29 @@ impl Experiment {
     /// The manifest as fetched at open.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Fetch a metadata table whole, checked against its manifest entry.
+    ///
+    /// ### Params
+    ///
+    /// * `table` - The entry, e.g. `manifest().obs`
+    ///
+    /// ### Returns
+    ///
+    /// The bytes, or [`BxAtlasError::ObjectMismatch`] when size or xxh3
+    /// differ from the entry.
+    pub fn read_table(&self, table: &Table) -> Result<Bytes, BxAtlasError> {
+        let path = object_path(&self.root, &table.path)?;
+        let bytes = self
+            .rt
+            .block_on(async { self.store.get(&path).await?.bytes().await })?;
+        self.io.add(&bytes);
+        let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
+        if bytes.len() as u64 != table.size || hash != table.xxh3 {
+            return Err(BxAtlasError::ObjectMismatch(table.path.clone()));
+        }
+        Ok(bytes)
     }
 
     /// Read cells into one CSR matrix.
@@ -173,7 +273,20 @@ impl Experiment {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(gather_rows(cells, cps, &groups, &parts, ms.n_genes))
+        let rows: Vec<(usize, usize)> = cells
+            .iter()
+            .map(|&c| {
+                let g = groups
+                    .binary_search_by_key(&(c / cps), |(s, _)| *s)
+                    .expect("every requested shard has a group");
+                let row = groups[g]
+                    .1
+                    .binary_search(&(c % cps))
+                    .expect("every requested cell has a row");
+                (g, row)
+            })
+            .collect();
+        Ok(gather_rows(&rows, &parts, ms.n_genes))
     }
 
     /// Fetch and parse the header and tail of every listed shard not yet
@@ -214,15 +327,167 @@ impl Experiment {
     /// The shard id and its chunk index.
     async fn fetch_index(&self, s: usize) -> Result<(usize, CellChunkIndex), BxAtlasError> {
         let shard = &self.manifest.measurement(RNA)?.shards[s];
-        let path = object_path(&self.root, &shard.path)?;
+        let index = self
+            .fetch_header_tail(&shard.path, shard.tail_start, shard.size)
+            .await?;
+        Ok((s, index))
+    }
+
+    /// Fetch the header and tail of a v5 object and index its chunks.
+    ///
+    /// ### Params
+    ///
+    /// * `rel` - Object path relative to the experiment root
+    /// * `tail_start` - Where the tail starts, from the manifest
+    /// * `size` - Object size, from the manifest
+    ///
+    /// ### Returns
+    ///
+    /// The chunk index.
+    async fn fetch_header_tail(
+        &self,
+        rel: &str,
+        tail_start: u64,
+        size: u64,
+    ) -> Result<CellChunkIndex, BxAtlasError> {
+        let path = object_path(&self.root, rel)?;
         let (head, tail) = futures::try_join!(
             self.counted_get_range(&path, 0..V5_HEADER_LEN as u64),
-            self.counted_get_range(&path, shard.tail_start..shard.size),
+            self.counted_get_range(&path, tail_start..size),
         )?;
-        Ok((
-            s,
-            CellChunkIndex::from_header_tail(&head, &tail, shard.tail_start)?,
-        ))
+        Ok(CellChunkIndex::from_header_tail(&head, &tail, tail_start)?)
+    }
+
+    /// Read genes from the gene-major copy into one CSC matrix.
+    ///
+    /// The gene store's header and tail are fetched on first use, then one
+    /// ranged request batch per call.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices, in output column order; repeats allowed
+    /// * `cells_to_keep` - Cells to keep, in output row order, or `None` for
+    ///   all cells
+    /// * `data_layer` - Which layer(s) to materialise
+    ///
+    /// ### Returns
+    ///
+    /// CSC of shape `(cells, genes.len())`, or an error for an experiment
+    /// without a gene store, a gene out of range or a chunk that fails its
+    /// checks.
+    pub fn read_genes<T>(
+        &self,
+        genes: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
+    ) -> Result<CompressedSparseData2<T, f32>, BxAtlasError>
+    where
+        T: BixverseNumeric + FromPrimitive,
+    {
+        let (index, bytes) = self.fetch_genes(genes, &[])?;
+        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
+        Ok(index.decode_genes(genes, &slices, cells_to_keep, data_layer)?)
+    }
+
+    /// Read genes from the gene-major copy as one chunk each, both layers,
+    /// over all cells.
+    ///
+    /// Once these are fetched, the chunks of `next` are fetched in the
+    /// background while the caller decodes and computes. A later call for
+    /// exactly `next` takes them; any other call drops them.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices, in output order; repeats allowed
+    /// * `next` - Genes the caller expects to read next, empty for none
+    ///
+    /// ### Returns
+    ///
+    /// One chunk per entry of `genes`, or the errors of [`Self::read_genes`].
+    pub fn read_gene_chunks(
+        &self,
+        genes: &[usize],
+        next: &[usize],
+    ) -> Result<Vec<CscGeneChunk>, BxAtlasError> {
+        let (index, bytes) = self.fetch_genes(genes, next)?;
+        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
+        Ok(index.decode_gene_chunks(genes, &slices)?)
+    }
+
+    /// Fetch the chunks of some genes, loading the gene store's header and
+    /// tail on first use, then start the readahead of `next`.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices
+    /// * `next` - See [`Self::read_gene_chunks`]
+    ///
+    /// ### Returns
+    ///
+    /// The gene store's index and one buffer per entry of `genes`, or an
+    /// error for an experiment without a gene store or a gene out of range.
+    fn fetch_genes(
+        &self,
+        genes: &[usize],
+        next: &[usize],
+    ) -> Result<(&CellChunkIndex, Vec<Bytes>), BxAtlasError> {
+        let ms = self.manifest.measurement(RNA)?;
+        let Some(store) = ms.genes.as_ref() else {
+            return Err(BxAtlasError::InvalidArgument(
+                "experiment has no gene store; reingest it".into(),
+            ));
+        };
+        if let Some(&g) = genes.iter().chain(next).find(|&&g| g >= ms.n_genes) {
+            return Err(BxAtlasError::InvalidArgument(format!(
+                "gene {g} out of range for {} genes",
+                ms.n_genes
+            )));
+        }
+        if self.genes.get().is_none() {
+            let index = self.rt.block_on(self.fetch_header_tail(
+                &store.path,
+                store.tail_start,
+                store.size,
+            ))?;
+            let _ = self.genes.set(index);
+        }
+        let index = self.genes.get().expect("set above");
+        let ranges = |gs: &[usize]| {
+            gs.iter()
+                .map(|&g| index.chunk_range(g))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let path = object_path(&self.root, &store.path)?;
+
+        let ahead = self.readahead.lock().expect("readahead lock").take();
+        let bytes = match ahead {
+            Some((g, h)) if g == genes => self
+                .rt
+                .block_on(h)
+                .map_err(|e| BxAtlasError::Io(std::io::Error::other(e)))??,
+            other => {
+                if let Some((_, h)) = other {
+                    h.abort();
+                }
+                self.rt.block_on(get_ranges_split(
+                    self.store.as_ref(),
+                    &path,
+                    &ranges(genes)?,
+                    GENE_COALESCE_GAP,
+                    &self.io,
+                ))?
+            }
+        };
+
+        if !next.is_empty() {
+            let (store, io, ranges) =
+                (Arc::clone(&self.store), Arc::clone(&self.io), ranges(next)?);
+            let h = self.rt.spawn(async move {
+                get_ranges_split(store.as_ref(), &path, &ranges, GENE_COALESCE_GAP, &io).await
+            });
+            *self.readahead.lock().expect("readahead lock") = Some((next.to_vec(), h));
+        }
+        Ok((index, bytes))
     }
 
     /// Fetch the chunks of some cells of a loaded shard.
@@ -242,12 +507,14 @@ impl Experiment {
             .map(|&c| index.chunk_range(c))
             .collect::<Result<Vec<_>, _>>()?;
         let path = object_path(&self.root, &self.manifest.measurement(RNA)?.shards[s].path)?;
-        Ok(coalesce_ranges(
+        get_ranges_split(
+            self.store.as_ref(),
+            &path,
             &ranges,
-            |r| self.counted_get_range(&path, r),
-            OBJECT_STORE_COALESCE_DEFAULT,
+            CELL_COALESCE_GAP,
+            &self.io,
         )
-        .await?)
+        .await
     }
 
     /// Fetch one byte range and count it in [`Self::io_stats`].
@@ -266,8 +533,7 @@ impl Experiment {
         range: Range<u64>,
     ) -> object_store::Result<Bytes> {
         let b = self.store.get_range(path, range).await?;
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        self.io.add(&b);
         Ok(b)
     }
 
@@ -285,23 +551,19 @@ impl Experiment {
     }
 }
 
-/// Copy decoded shard parts into one CSR matrix in the requested row order.
+/// Copy rows of decoded parts into one CSR matrix.
 ///
 /// ### Params
 ///
-/// * `cells` - Global cell indices, in output order
-/// * `cps` - Cells per shard
-/// * `groups` - `(shard, sorted local cells)` that `parts` were decoded from
-/// * `parts` - One CSR per group, rows in the order of its local cells
+/// * `rows` - `(part, row within part)` for every output row, in output order
+/// * `parts` - Decoded CSR parts
 /// * `n_genes` - Columns
 ///
 /// ### Returns
 ///
 /// The CSR.
-fn gather_rows<T>(
-    cells: &[usize],
-    cps: usize,
-    groups: &[(usize, Vec<usize>)],
+pub(crate) fn gather_rows<T>(
+    rows: &[(usize, usize)],
     parts: &[CompressedSparseData2<T, f32>],
     n_genes: usize,
 ) -> CompressedSparseData2<T, f32>
@@ -312,17 +574,10 @@ where
     let mut data = Vec::new();
     let mut data_2 = has_norm.then(Vec::new);
     let mut indices = Vec::new();
-    let mut indptr = Vec::with_capacity(cells.len() + 1);
+    let mut indptr = Vec::with_capacity(rows.len() + 1);
     indptr.push(0u32);
-    for &c in cells {
-        let g = groups
-            .binary_search_by_key(&(c / cps), |(s, _)| *s)
-            .expect("every requested shard has a group");
-        let row = groups[g]
-            .1
-            .binary_search(&(c % cps))
-            .expect("every requested cell has a row");
-        let p = &parts[g];
+    for &(part, row) in rows {
+        let p = &parts[part];
         let span = p.indptr[row] as usize..p.indptr[row + 1] as usize;
         if !p.data.is_empty() {
             data.extend_from_slice(&p.data[span.clone()]);
@@ -339,8 +594,88 @@ where
         indptr,
         cs_type: CompressedSparseFormat::Csr,
         data_2,
-        shape: (cells.len(), n_genes),
+        shape: (rows.len(), n_genes),
     }
+}
+
+/// Fetch byte ranges of one object: ranges at most `gap` apart share a span,
+/// spans are cut into GETs of at most [`MAX_GET`], and [`GET_CONCURRENCY`]
+/// GETs run at once.
+///
+/// ### Params
+///
+/// * `store` - The store
+/// * `path` - The object
+/// * `ranges` - Byte ranges, any order, may overlap
+/// * `gap` - Largest gap fetched to merge two ranges
+/// * `io` - Counts every GET
+///
+/// ### Returns
+///
+/// One buffer per range, in the order of `ranges`.
+async fn get_ranges_split(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    ranges: &[Range<u64>],
+    gap: u64,
+    io: &IoCounters,
+) -> Result<Vec<Bytes>, BxAtlasError> {
+    let mut sorted: Vec<&Range<u64>> = ranges.iter().collect();
+    sorted.sort_unstable_by_key(|r| r.start);
+    let mut spans: Vec<Range<u64>> = Vec::new();
+    for r in sorted {
+        match spans.last_mut() {
+            Some(s) if r.start <= s.end + gap => s.end = s.end.max(r.end),
+            _ => spans.push(r.clone()),
+        }
+    }
+    let gets: Vec<Range<u64>> = spans
+        .iter()
+        .flat_map(|s| {
+            (s.start..s.end)
+                .step_by(MAX_GET as usize)
+                .map(|a| a..(a + MAX_GET).min(s.end))
+        })
+        .collect();
+    // collected first: a lazy `map` here trips the `Send` check of a spawned
+    // readahead
+    let futs: Vec<_> = gets
+        .iter()
+        .map(|g| async move {
+            let b = store.get_range(path, g.clone()).await?;
+            io.add(&b);
+            Ok::<_, object_store::Error>(b)
+        })
+        .collect();
+    let parts: Vec<Bytes> = stream::iter(futs)
+        .buffered(GET_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    // stitch the GETs of each span back together; spans of one GET stay as is
+    let mut parts = parts.into_iter();
+    let joined: Vec<Bytes> = spans
+        .iter()
+        .map(|s| {
+            let n = (s.end - s.start).div_ceil(MAX_GET) as usize;
+            if n == 1 {
+                return parts.next().expect("one GET per span part");
+            }
+            let mut buf = Vec::with_capacity((s.end - s.start) as usize);
+            for p in parts.by_ref().take(n) {
+                buf.extend_from_slice(&p);
+            }
+            Bytes::from(buf)
+        })
+        .collect();
+    Ok(ranges
+        .iter()
+        .map(|r| {
+            let i = spans.partition_point(|s| s.start <= r.start) - 1;
+            let at = spans[i].start;
+            joined[i].slice((r.start - at) as usize..(r.end - at) as usize)
+        })
+        .collect())
 }
 
 /// The object store and root for an experiment URL.
@@ -407,23 +742,64 @@ fn object_path(root: &str, rel: &str) -> Result<ObjectPath, BxAtlasError> {
 /// ### Returns
 ///
 /// The upstream error, unchanged when it was one.
-fn to_sc(e: BxAtlasError) -> ScDataErrors {
+pub(crate) fn to_sc(e: BxAtlasError) -> ScDataErrors {
     match e {
         BxAtlasError::ScData(e) => e,
         e => ScDataErrors::BinaryIo(std::io::Error::other(e)),
     }
 }
 
-/// The gene-major reads this cell-major backend cannot serve.
+/// The block a streaming reader likely asks for after `genes`: the same
+/// number of genes straight after, when `genes` is one ascending run.
+///
+/// ### Params
+///
+/// * `genes` - Genes just read
+/// * `n_genes` - Genes in the store
 ///
 /// ### Returns
 ///
-/// [`ScDataErrors::ReaderModeMismatch`].
-fn no_genes<T>() -> Result<T, ScDataErrors> {
-    Err(ScDataErrors::ReaderModeMismatch {
-        actual: "cell-based",
-        requested: "gene-based",
-    })
+/// The next block, clipped to the store; empty when `genes` is not a run.
+pub(crate) fn next_block(genes: &[usize], n_genes: usize) -> Vec<usize> {
+    match (genes.first(), genes.last()) {
+        (Some(&a), Some(&b)) if genes.is_sorted() && b - a + 1 == genes.len() => {
+            (b + 1..(b + 1 + genes.len()).min(n_genes)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Split a raw count CSR into cell chunks, the normalised layer derived as
+/// log-CPM against `target`.
+///
+/// ### Params
+///
+/// * `csr` - Raw counts, one row per entry of `indices`
+/// * `indices` - Original index of every row
+/// * `target` - Log-CPM target
+///
+/// ### Returns
+///
+/// One chunk per row.
+pub(crate) fn csr_to_chunks(
+    csr: &CompressedSparseData2<u32, f32>,
+    indices: &[usize],
+    target: f32,
+) -> Vec<CsrCellChunk> {
+    indices
+        .par_iter()
+        .enumerate()
+        .map(|(row, &cell)| {
+            let span = csr.indptr[row] as usize..csr.indptr[row + 1] as usize;
+            CsrCellChunk::from_data(
+                &csr.data[span.clone()],
+                &csr.indices[span],
+                cell,
+                target,
+                true,
+            )
+        })
+        .collect()
 }
 
 impl SingleCellReading for Experiment {
@@ -433,25 +809,18 @@ impl SingleCellReading for Experiment {
         let csr = self
             .read_cells::<u32>(indices, &DataLayerReturn::Raw)
             .map_err(to_sc)?;
-        let target = self.target_size().unwrap_or(0.0);
-        Ok(indices
-            .iter()
-            .enumerate()
-            .map(|(row, &cell)| {
-                let span = csr.indptr[row] as usize..csr.indptr[row + 1] as usize;
-                CsrCellChunk::from_data(
-                    &csr.data[span.clone()],
-                    &csr.indices[span],
-                    cell,
-                    target,
-                    true,
-                )
-            })
-            .collect())
+        Ok(csr_to_chunks(
+            &csr,
+            indices,
+            self.target_size().unwrap_or(0.0),
+        ))
     }
 
-    fn read_gene_parallel(&self, _: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
-        no_genes()
+    /// Read genes as chunks from the gene-major copy.
+    fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
+        let n = self.manifest.measurement(RNA).map_err(to_sc)?.n_genes;
+        self.read_gene_chunks(indices, &next_block(indices, n))
+            .map_err(to_sc)
     }
 
     fn read_cells_sparse<T>(
@@ -467,14 +836,15 @@ impl SingleCellReading for Experiment {
 
     fn read_genes_sparse<T>(
         &self,
-        _: &[usize],
-        _: Option<&IndexSet<u32>>,
-        _: &DataLayerReturn,
+        indices: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
     ) -> Result<CompressedSparseData2<T, f32>, ScDataErrors>
     where
         T: BixverseNumeric + FromPrimitive,
     {
-        no_genes()
+        self.read_genes(indices, cells_to_keep, data_layer)
+            .map_err(to_sc)
     }
 
     fn dims(&self) -> StoreDims {
@@ -507,6 +877,7 @@ mod tests {
     use super::*;
     use crate::ingest::ingest_store;
     use crate::ingest::tests::write_source;
+    use crate::manifest::OBS_FILE;
     use std::fs;
     use std::path::Path;
 
@@ -525,7 +896,7 @@ mod tests {
         let src = dir.path().join("src.bx");
         write_source(&src, n_cells, 13);
         let out = dir.path().join("exp");
-        ingest_store(&src.to_string_lossy(), &out, cps).unwrap();
+        ingest_store(&src.to_string_lossy(), &out, cps, None, None).unwrap();
         (dir, src.to_string_lossy().into_owned(), out)
     }
 
@@ -584,10 +955,24 @@ mod tests {
             );
             assert_eq!(g.original_index, w.original_index);
         }
-        assert!(matches!(
-            e.read_gene_parallel(&[0]),
-            Err(ScDataErrors::ReaderModeMismatch { .. })
-        ));
+
+        // gene reads over object_store equal the gene store read locally
+        let local =
+            ParallelSparseReader::new(&exp.join("ms/rna/genes.bx").to_string_lossy()).unwrap();
+        let genes = [12, 0, 5, 5];
+        let keep: IndexSet<u32> = [20u32, 3, 7].into_iter().collect();
+        for k in [None, Some(&keep)] {
+            let got = e
+                .read_genes_sparse::<u32>(&genes, k, &DataLayerReturn::BothLayers)
+                .unwrap();
+            let want = local
+                .read_genes_sparse::<u32>(&genes, k, &DataLayerReturn::BothLayers)
+                .unwrap();
+            assert_eq!((got.indptr, got.indices), (want.indptr, want.indices));
+            assert_eq!((got.data, got.data_2), (want.data, want.data_2));
+        }
+        let err = e.read_genes::<u32>(&[13], None, &DataLayerReturn::Raw);
+        assert!(matches!(err, Err(BxAtlasError::InvalidArgument(_))));
     }
 
     #[test]
@@ -639,6 +1024,26 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_read_table_checks_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bx");
+        write_source(&src, 4, 3);
+        let out = dir.path().join("exp");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join(OBS_FILE), b"parquet bytes").unwrap();
+        ingest_store(&src.to_string_lossy(), &out, 2, None, None).unwrap();
+
+        let e = Experiment::open(&out.to_string_lossy()).unwrap();
+        let obs = e.manifest().obs.clone().unwrap();
+        assert_eq!(&e.read_table(&obs).unwrap()[..], b"parquet bytes");
+
+        // same size, one byte flipped
+        fs::write(out.join(OBS_FILE), b"parquet bytez").unwrap();
+        let err = e.read_table(&obs);
+        assert!(matches!(err, Err(BxAtlasError::ObjectMismatch(p)) if p == OBS_FILE));
+    }
+
+    #[test]
     fn test_remote_corrupt_chunk() {
         let (_d, _, exp) = setup(12, 5);
         let path = exp.join("ms/rna/cells/000000.bx");
@@ -659,5 +1064,39 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
         let e = Experiment::open(&exp.to_string_lossy()).unwrap();
         assert!(e.read_cells::<u32>(&[0], &DataLayerReturn::Raw).is_err());
+    }
+
+    #[test]
+    fn test_get_ranges_split_matches_slices() {
+        let n = 3 * MAX_GET as usize - 7;
+        let data: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
+        let store = object_store::memory::InMemory::new();
+        let path = ObjectPath::from("obj");
+        let rt = runtime().unwrap();
+        rt.block_on(store.put(&path, data.clone().into())).unwrap();
+        let m = MAX_GET;
+        let ranges = vec![
+            // straddles two GETs, out of order, far from the next one
+            m - 100..m + 100,
+            0..10,
+            // overlaps the first, and one past the gap
+            m - 50..m + 3000,
+            20..30,
+            10 + GENE_COALESCE_GAP + 1..10 + GENE_COALESCE_GAP + 9,
+            // a span cut into three GETs
+            5..n as u64,
+        ];
+        let got = rt
+            .block_on(get_ranges_split(
+                &store,
+                &path,
+                &ranges,
+                GENE_COALESCE_GAP,
+                &IoCounters::default(),
+            ))
+            .unwrap();
+        for (r, g) in ranges.iter().zip(&got) {
+            assert_eq!(g.as_ref(), &data[r.start as usize..r.end as usize]);
+        }
     }
 }

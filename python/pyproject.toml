@@ -28,12 +28,20 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/GregorLueg/bxatlas-rs"
 
+[project.optional-dependencies]
+catalogue = [
+    "duckdb>=2.0.1",
+    "pyarrow>=26.0.1",
+]
+
 [dependency-groups]
 dev = [
     "anndata>=0.12.19",
     "click>=8.5.1",
+    "duckdb>=2.0.1",
     "maturin>=1.15,<2.0",
     "obstore>=0.12.1",
+    "pyarrow>=26.0.1",
     "pytest>=8",
     "ruff>=0.9",
     "ty>=0.0.1",

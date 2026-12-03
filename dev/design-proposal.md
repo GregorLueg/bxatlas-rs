@@ -2,8 +2,8 @@
 
 Status: draft for discussion, written 2026-12-02. Shape A (section 3) is
 built as a PoC; its first numbers, synthetic data on local MinIO, are in
-`dev/bench-2026-12-02-synth-100k-minio.md`. Atlas reads and materialise
-(section 4) are built over experiments listed by hand; the catalogue is not.
+`dev/bench-2026-12-02-synth-100k-minio.md`. Atlas reads, materialise
+and a first DuckLake catalogue (section 4) are built.
 Everything else is unmeasured.
 Statements about Zarr, TileDB-SOMA and anndata come from memory and need
 checking against their code before we lean on them.
@@ -207,7 +207,18 @@ by the experiments the selected cells come from (decided 2026-12-03), with a
 dataset x gene presence table alongside, so "not measured" stays distinct
 from zero.
 
-Until the catalogue exists, `bxatlas.Atlas` builds the universe itself: it
+**Built (2026-12-03), `bxatlas.catalogue.Catalogue`.** Decided: harmonised
+cell columns are copied into DuckLake-owned parquet (see question 9); genes
+are keyed by unversioned Ensembl id (`experiment_genes`: `experiment_id`,
+`gene_idx`, `gene_id`), no integer global gene id, and an atlas builds the
+dense sorted union of its experiments at open; `cells` carries
+`cell_type_ontology_term_id`, `tissue_ontology_term_id`,
+`assay_ontology_term_id`, `donor_id`, `sample_id`, nullable; the atlas still
+fetches each manifest, so no `shards` table yet. `register` and `remove` are
+one snapshot each. `select(sql)` returns an `Atlas` over the experiments the
+cells come from plus dense indices for `materialise`.
+
+Without a catalogue, `bxatlas.Atlas` builds the universe itself: it
 reads every experiment's manifest and `var.parquet` and sorts the union of
 `gene_id`. Gene metadata of the universe comes from the first experiment, in
 atlas order, that measured the gene.
@@ -264,6 +275,8 @@ peak memory. Every table states machine, region, dataset and versions.
    gain at 972k cells: contiguous 1 % reads in 0.07 s against 1.52 s random;
    a real cell type query is several runs per experiment, not one.
 8. Small experiments make tiny shards and request-bound reads. Unmeasured.
-9. Does DuckLake register existing parquet files without rewriting them?
-   Check its docs before relying on it for `cells`.
+9. Answered 2026-12-03 (duckdb 2.0.1): `ducklake_add_data_files` registers
+   existing parquet in place, but `ducklake_rewrite_data_files` plus
+   `cleanup_old_files` then deletes the registered file. The catalogue
+   therefore copies, never registers experiment objects.
 10. Re-encode cost at materialise: time it on 300k cells.

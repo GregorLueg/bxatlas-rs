@@ -18,6 +18,7 @@ use num_traits::FromPrimitive;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use rayon::prelude::*;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::errors::BxAtlasError;
@@ -27,6 +28,18 @@ use crate::manifest::{MANIFEST_FILE, Manifest};
 /// Shards fetched at the same time. Each shard request is itself split into
 /// up to ten parallel range requests by `object_store`. Not tuned.
 const SHARD_CONCURRENCY: usize = 16;
+
+/// Gene chunk ranges closer than this share one GET. `object_store` merges
+/// up to 1 MB apart, which on a scattered gene list sends mostly gaps.
+const GENE_COALESCE_GAP: u64 = 64 * 1024;
+
+/// Longest gene GET; longer merged spans are split so they stream in
+/// parallel.
+const GENE_MAX_GET: u64 = 8 * 1024 * 1024;
+
+/// Gene GETs in flight per experiment. A scattered gene list (HVG pass 2)
+/// turns into hundreds of small GETs, so latency, not bandwidth, sets it.
+const GENE_GET_CONCURRENCY: usize = 64;
 
 /// Drives the requests behind the synchronous API, shared by every
 /// experiment in the process: one worker pool, not one per experiment.
@@ -335,7 +348,9 @@ impl Experiment {
             .map(|&g| index.chunk_range(g))
             .collect::<Result<Vec<_>, _>>()?;
         let path = object_path(&self.root, &store.path)?;
-        let bytes = self.rt.block_on(self.store.get_ranges(&path, &ranges))?;
+        let bytes = self
+            .rt
+            .block_on(get_ranges_split(self.store.as_ref(), &path, &ranges))?;
         Ok((index, bytes))
     }
 
@@ -418,6 +433,72 @@ where
         data_2,
         shape: (rows.len(), n_genes),
     }
+}
+
+/// Fetch byte ranges of one object: ranges at most [`GENE_COALESCE_GAP`]
+/// apart share a span, spans are cut into GETs of at most [`GENE_MAX_GET`],
+/// and [`GENE_GET_CONCURRENCY`] GETs run at once.
+///
+/// ### Params
+///
+/// * `store` - The store
+/// * `path` - The object
+/// * `ranges` - Byte ranges, any order, may overlap
+///
+/// ### Returns
+///
+/// One buffer per range, in the order of `ranges`.
+async fn get_ranges_split(
+    store: &dyn ObjectStore,
+    path: &ObjectPath,
+    ranges: &[Range<u64>],
+) -> Result<Vec<Bytes>, BxAtlasError> {
+    let mut sorted: Vec<&Range<u64>> = ranges.iter().collect();
+    sorted.sort_unstable_by_key(|r| r.start);
+    let mut spans: Vec<Range<u64>> = Vec::new();
+    for r in sorted {
+        match spans.last_mut() {
+            Some(s) if r.start <= s.end + GENE_COALESCE_GAP => s.end = s.end.max(r.end),
+            _ => spans.push(r.clone()),
+        }
+    }
+    let gets: Vec<Range<u64>> = spans
+        .iter()
+        .flat_map(|s| {
+            (s.start..s.end)
+                .step_by(GENE_MAX_GET as usize)
+                .map(|a| a..(a + GENE_MAX_GET).min(s.end))
+        })
+        .collect();
+    let parts: Vec<Bytes> = stream::iter(gets.iter().map(|g| store.get_range(path, g.clone())))
+        .buffered(GENE_GET_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    // stitch the GETs of each span back together; spans of one GET stay as is
+    let mut parts = parts.into_iter();
+    let joined: Vec<Bytes> = spans
+        .iter()
+        .map(|s| {
+            let n = (s.end - s.start).div_ceil(GENE_MAX_GET) as usize;
+            if n == 1 {
+                return parts.next().expect("one GET per span part");
+            }
+            let mut buf = Vec::with_capacity((s.end - s.start) as usize);
+            for p in parts.by_ref().take(n) {
+                buf.extend_from_slice(&p);
+            }
+            Bytes::from(buf)
+        })
+        .collect();
+    Ok(ranges
+        .iter()
+        .map(|r| {
+            let i = spans.partition_point(|s| s.start <= r.start) - 1;
+            let at = spans[i].start;
+            joined[i].slice((r.start - at) as usize..(r.end - at) as usize)
+        })
+        .collect())
 }
 
 /// The object store and root for an experiment URL.
@@ -736,5 +817,33 @@ mod tests {
         fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
         let e = Experiment::open(&exp.to_string_lossy()).unwrap();
         assert!(e.read_cells::<u32>(&[0], &DataLayerReturn::Raw).is_err());
+    }
+
+    #[test]
+    fn test_get_ranges_split_matches_slices() {
+        let n = 3 * GENE_MAX_GET as usize - 7;
+        let data: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
+        let store = object_store::memory::InMemory::new();
+        let path = ObjectPath::from("obj");
+        let rt = runtime().unwrap();
+        rt.block_on(store.put(&path, data.clone().into())).unwrap();
+        let m = GENE_MAX_GET;
+        let ranges = vec![
+            // straddles two GETs, out of order, far from the next one
+            m - 100..m + 100,
+            0..10,
+            // overlaps the first, and one past the gap
+            m - 50..m + 3000,
+            20..30,
+            10 + GENE_COALESCE_GAP + 1..10 + GENE_COALESCE_GAP + 9,
+            // a span cut into three GETs
+            5..n as u64,
+        ];
+        let got = rt
+            .block_on(get_ranges_split(&store, &path, &ranges))
+            .unwrap();
+        for (r, g) in ranges.iter().zip(&got) {
+            assert_eq!(g.as_ref(), &data[r.start as usize..r.end as usize]);
+        }
     }
 }

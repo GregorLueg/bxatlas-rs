@@ -50,6 +50,17 @@ class Experiment:
         """The parsed manifest."""
         return json.loads(self._inner.manifest_json())
 
+    @property
+    @beartype
+    def io_stats(self) -> dict[str, int]:
+        """Requests made and bytes received since opening, manifest included.
+
+        Bytes count what the store returned, including the gaps fetched when
+        nearby chunk ranges are coalesced into one request.
+        """
+        requests, n_bytes = self._inner.io_stats()
+        return {"requests": requests, "bytes": n_bytes}
+
     @beartype
     def read_cells(self, cells: np.ndarray | list[int] | range) -> sp.csr_matrix:
         """Read the raw counts of cells.

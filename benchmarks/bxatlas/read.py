@@ -1,7 +1,8 @@
 """Read cells of a bxatlas experiment; one timed run per process.
 
 Runs in the `python/` project environment (the local bxatlas build), not as a
-standalone uv script. Prints one JSON line: open time, read time, nnz, peak RSS.
+standalone uv script. Prints one JSON line: open time, read time, nnz, peak
+RSS, and the requests and MB the reader itself fetched (open included).
 """
 
 import json
@@ -43,6 +44,8 @@ def main(url: str, cells: Path, batch: int, out: Path | None) -> None:
                 "open_s": t_open,
                 "read_s": t_read,
                 "nnz": sum(p.nnz for p in parts),
+                "client_requests": exp.io_stats["requests"],
+                "client_mb": exp.io_stats["bytes"] / 2**20,
                 "maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                 / RSS_PER_MB,
             }

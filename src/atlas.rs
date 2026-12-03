@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
-use crate::remote::{Experiment, csr_to_chunks, gather_rows, to_sc};
+use crate::remote::{Experiment, csr_to_chunks, gather_rows, next_block, to_sc};
 
 /// Cells read and written per batch when materialising. Read memory scales
 /// with it; larger batches were no faster.
@@ -478,16 +478,21 @@ impl SingleCellReading for Atlas {
     }
 
     /// Read universe genes as chunks over all cells. Each experiment's chunks
-    /// move into the output; only genes measured by several are copied.
+    /// move into the output; only genes measured by several are copied. A
+    /// contiguous block starts the readahead of the next one, see
+    /// [`Experiment::read_gene_chunks`].
     fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
         self.check_genes(indices).map_err(to_sc)?;
+        let next = next_block(indices, self.n_genes);
         let read = (0..self.entries.len())
             .filter(|&e| self.entries[e].meta.n_cells > 0)
             .collect::<Vec<_>>()
             .into_par_iter()
             .map(|e| {
                 let (cols, local) = self.local_genes(e, indices);
-                Ok((e, cols, self.experiment(e)?.read_gene_chunks(&local)?))
+                let (_, local_next) = self.local_genes(e, &next);
+                let chunks = self.experiment(e)?.read_gene_chunks(&local, &local_next)?;
+                Ok((e, cols, chunks))
             })
             .collect::<Result<Vec<_>, BxAtlasError>>()
             .map_err(to_sc)?;
@@ -763,6 +768,20 @@ mod tests {
             assert_eq!(g.data_raw.elem_size(), w.data_raw.elem_size());
             assert!(g.data_raw.iter().eq(w.data_raw.iter()));
             assert_eq!(g.data_norm, w.data_norm);
+        }
+
+        // consecutive blocks take the readahead, a jump drops it, the last
+        // block is clipped
+        for block in [0..6, 6..12, 2..8, 14..20] {
+            let genes: Vec<usize> = block.collect();
+            let got = atlas.read_gene_parallel(&genes).unwrap();
+            let want = local.read_gene_parallel(&genes).unwrap();
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.original_index, w.original_index);
+                assert_eq!(g.indices, w.indices);
+                assert!(g.data_raw.iter().eq(w.data_raw.iter()));
+                assert_eq!(g.data_norm, w.data_norm);
+            }
         }
     }
 

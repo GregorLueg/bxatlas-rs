@@ -19,7 +19,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use rayon::prelude::*;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
@@ -74,8 +74,25 @@ pub struct Experiment {
     shards: Vec<OnceLock<CellChunkIndex>>,
     /// Chunk offsets of the gene store, filled on first use.
     genes: OnceLock<CellChunkIndex>,
+    /// Gene chunks fetched ahead of the next read: the genes and the pending
+    /// fetch, see [`Self::read_gene_chunks`].
+    readahead: Mutex<Option<GeneReadahead>>,
     /// The shared runtime, see [`runtime`].
     rt: &'static tokio::runtime::Runtime,
+}
+
+/// Genes fetched ahead, and the fetch behind them.
+type GeneReadahead = (
+    Vec<usize>,
+    tokio::task::JoinHandle<Result<Vec<Bytes>, BxAtlasError>>,
+);
+
+impl Drop for Experiment {
+    fn drop(&mut self) {
+        if let Some((_, h)) = self.readahead.get_mut().ok().and_then(Option::take) {
+            h.abort();
+        }
+    }
 }
 
 impl Experiment {
@@ -103,6 +120,7 @@ impl Experiment {
             manifest,
             shards: (0..n_shards).map(|_| OnceLock::new()).collect(),
             genes: OnceLock::new(),
+            readahead: Mutex::new(None),
             rt,
         })
     }
@@ -289,7 +307,7 @@ impl Experiment {
     where
         T: BixverseNumeric + FromPrimitive,
     {
-        let (index, bytes) = self.fetch_genes(genes)?;
+        let (index, bytes) = self.fetch_genes(genes, &[])?;
         let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
         Ok(index.decode_genes(genes, &slices, cells_to_keep, data_layer)?)
     }
@@ -297,38 +315,52 @@ impl Experiment {
     /// Read genes from the gene-major copy as one chunk each, both layers,
     /// over all cells.
     ///
+    /// Once these are fetched, the chunks of `next` are fetched in the
+    /// background while the caller decodes and computes. A later call for
+    /// exactly `next` takes them; any other call drops them.
+    ///
     /// ### Params
     ///
     /// * `genes` - Gene indices, in output order; repeats allowed
+    /// * `next` - Genes the caller expects to read next, empty for none
     ///
     /// ### Returns
     ///
     /// One chunk per entry of `genes`, or the errors of [`Self::read_genes`].
-    pub fn read_gene_chunks(&self, genes: &[usize]) -> Result<Vec<CscGeneChunk>, BxAtlasError> {
-        let (index, bytes) = self.fetch_genes(genes)?;
+    pub fn read_gene_chunks(
+        &self,
+        genes: &[usize],
+        next: &[usize],
+    ) -> Result<Vec<CscGeneChunk>, BxAtlasError> {
+        let (index, bytes) = self.fetch_genes(genes, next)?;
         let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
         Ok(index.decode_gene_chunks(genes, &slices)?)
     }
 
     /// Fetch the chunks of some genes, loading the gene store's header and
-    /// tail on first use.
+    /// tail on first use, then start the readahead of `next`.
     ///
     /// ### Params
     ///
     /// * `genes` - Gene indices
+    /// * `next` - See [`Self::read_gene_chunks`]
     ///
     /// ### Returns
     ///
     /// The gene store's index and one buffer per entry of `genes`, or an
     /// error for an experiment without a gene store or a gene out of range.
-    fn fetch_genes(&self, genes: &[usize]) -> Result<(&CellChunkIndex, Vec<Bytes>), BxAtlasError> {
+    fn fetch_genes(
+        &self,
+        genes: &[usize],
+        next: &[usize],
+    ) -> Result<(&CellChunkIndex, Vec<Bytes>), BxAtlasError> {
         let ms = self.manifest.measurement(RNA)?;
         let Some(store) = ms.genes.as_ref() else {
             return Err(BxAtlasError::InvalidArgument(
                 "experiment has no gene store; reingest it".into(),
             ));
         };
-        if let Some(&g) = genes.iter().find(|&&g| g >= ms.n_genes) {
+        if let Some(&g) = genes.iter().chain(next).find(|&&g| g >= ms.n_genes) {
             return Err(BxAtlasError::InvalidArgument(format!(
                 "gene {g} out of range for {} genes",
                 ms.n_genes
@@ -343,14 +375,38 @@ impl Experiment {
             let _ = self.genes.set(index);
         }
         let index = self.genes.get().expect("set above");
-        let ranges = genes
-            .iter()
-            .map(|&g| index.chunk_range(g))
-            .collect::<Result<Vec<_>, _>>()?;
+        let ranges = |gs: &[usize]| {
+            gs.iter()
+                .map(|&g| index.chunk_range(g))
+                .collect::<Result<Vec<_>, _>>()
+        };
         let path = object_path(&self.root, &store.path)?;
-        let bytes = self
-            .rt
-            .block_on(get_ranges_split(self.store.as_ref(), &path, &ranges))?;
+
+        let ahead = self.readahead.lock().expect("readahead lock").take();
+        let bytes = match ahead {
+            Some((g, h)) if g == genes => self
+                .rt
+                .block_on(h)
+                .map_err(|e| BxAtlasError::Io(std::io::Error::other(e)))??,
+            other => {
+                if let Some((_, h)) = other {
+                    h.abort();
+                }
+                self.rt.block_on(get_ranges_split(
+                    self.store.as_ref(),
+                    &path,
+                    &ranges(genes)?,
+                ))?
+            }
+        };
+
+        if !next.is_empty() {
+            let (store, ranges) = (Arc::clone(&self.store), ranges(next)?);
+            let h = self
+                .rt
+                .spawn(async move { get_ranges_split(store.as_ref(), &path, &ranges).await });
+            *self.readahead.lock().expect("readahead lock") = Some((next.to_vec(), h));
+        }
         Ok((index, bytes))
     }
 
@@ -470,7 +526,13 @@ async fn get_ranges_split(
                 .map(|a| a..(a + GENE_MAX_GET).min(s.end))
         })
         .collect();
-    let parts: Vec<Bytes> = stream::iter(gets.iter().map(|g| store.get_range(path, g.clone())))
+    // collected first: a lazy `map` here trips the `Send` check of a spawned
+    // readahead
+    let futs: Vec<_> = gets
+        .iter()
+        .map(|g| store.get_range(path, g.clone()))
+        .collect();
+    let parts: Vec<Bytes> = stream::iter(futs)
         .buffered(GENE_GET_CONCURRENCY)
         .try_collect()
         .await?;
@@ -572,6 +634,26 @@ pub(crate) fn to_sc(e: BxAtlasError) -> ScDataErrors {
     }
 }
 
+/// The block a streaming reader likely asks for after `genes`: the same
+/// number of genes straight after, when `genes` is one ascending run.
+///
+/// ### Params
+///
+/// * `genes` - Genes just read
+/// * `n_genes` - Genes in the store
+///
+/// ### Returns
+///
+/// The next block, clipped to the store; empty when `genes` is not a run.
+pub(crate) fn next_block(genes: &[usize], n_genes: usize) -> Vec<usize> {
+    match (genes.first(), genes.last()) {
+        (Some(&a), Some(&b)) if genes.is_sorted() && b - a + 1 == genes.len() => {
+            (b + 1..(b + 1 + genes.len()).min(n_genes)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Split a raw count CSR into cell chunks, the normalised layer derived as
 /// log-CPM against `target`.
 ///
@@ -621,7 +703,9 @@ impl SingleCellReading for Experiment {
 
     /// Read genes as chunks from the gene-major copy.
     fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
-        self.read_gene_chunks(indices).map_err(to_sc)
+        let n = self.manifest.measurement(RNA).map_err(to_sc)?.n_genes;
+        self.read_gene_chunks(indices, &next_block(indices, n))
+            .map_err(to_sc)
     }
 
     fn read_cells_sparse<T>(

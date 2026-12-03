@@ -59,6 +59,8 @@ pub struct Experiment {
     manifest: Manifest,
     /// Chunk offsets per shard of the `rna` measurement, filled on first use.
     shards: Vec<OnceLock<CellChunkIndex>>,
+    /// Chunk offsets of the gene store, filled on first use.
+    genes: OnceLock<CellChunkIndex>,
     /// The shared runtime, see [`runtime`].
     rt: &'static tokio::runtime::Runtime,
 }
@@ -87,6 +89,7 @@ impl Experiment {
             root,
             manifest,
             shards: (0..n_shards).map(|_| OnceLock::new()).collect(),
+            genes: OnceLock::new(),
             rt,
         })
     }
@@ -216,15 +219,92 @@ impl Experiment {
     /// The shard id and its chunk index.
     async fn fetch_index(&self, s: usize) -> Result<(usize, CellChunkIndex), BxAtlasError> {
         let shard = &self.manifest.measurement(RNA)?.shards[s];
-        let path = object_path(&self.root, &shard.path)?;
+        let index = self
+            .fetch_header_tail(&shard.path, shard.tail_start, shard.size)
+            .await?;
+        Ok((s, index))
+    }
+
+    /// Fetch the header and tail of a v5 object and index its chunks.
+    ///
+    /// ### Params
+    ///
+    /// * `rel` - Object path relative to the experiment root
+    /// * `tail_start` - Where the tail starts, from the manifest
+    /// * `size` - Object size, from the manifest
+    ///
+    /// ### Returns
+    ///
+    /// The chunk index.
+    async fn fetch_header_tail(
+        &self,
+        rel: &str,
+        tail_start: u64,
+        size: u64,
+    ) -> Result<CellChunkIndex, BxAtlasError> {
+        let path = object_path(&self.root, rel)?;
         let (head, tail) = futures::try_join!(
             self.store.get_range(&path, 0..V5_HEADER_LEN as u64),
-            self.store.get_range(&path, shard.tail_start..shard.size),
+            self.store.get_range(&path, tail_start..size),
         )?;
-        Ok((
-            s,
-            CellChunkIndex::from_header_tail(&head, &tail, shard.tail_start)?,
-        ))
+        Ok(CellChunkIndex::from_header_tail(&head, &tail, tail_start)?)
+    }
+
+    /// Read genes from the gene-major copy into one CSC matrix.
+    ///
+    /// The gene store's header and tail are fetched on first use, then one
+    /// ranged request batch per call.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Gene indices, in output column order; repeats allowed
+    /// * `cells_to_keep` - Cells to keep, in output row order, or `None` for
+    ///   all cells
+    /// * `data_layer` - Which layer(s) to materialise
+    ///
+    /// ### Returns
+    ///
+    /// CSC of shape `(cells, genes.len())`, or an error for an experiment
+    /// without a gene store, a gene out of range or a chunk that fails its
+    /// checks.
+    pub fn read_genes<T>(
+        &self,
+        genes: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
+    ) -> Result<CompressedSparseData2<T, f32>, BxAtlasError>
+    where
+        T: BixverseNumeric + FromPrimitive,
+    {
+        let ms = self.manifest.measurement(RNA)?;
+        let Some(store) = ms.genes.as_ref() else {
+            return Err(BxAtlasError::InvalidArgument(
+                "experiment has no gene store; reingest it".into(),
+            ));
+        };
+        if let Some(&g) = genes.iter().find(|&&g| g >= ms.n_genes) {
+            return Err(BxAtlasError::InvalidArgument(format!(
+                "gene {g} out of range for {} genes",
+                ms.n_genes
+            )));
+        }
+        if self.genes.get().is_none() {
+            let index = self.rt.block_on(self.fetch_header_tail(
+                &store.path,
+                store.tail_start,
+                store.size,
+            ))?;
+            let _ = self.genes.set(index);
+        }
+        let index = self.genes.get().expect("set above");
+        let ranges = genes
+            .iter()
+            .map(|&g| index.chunk_range(g))
+            .collect::<Result<Vec<_>, _>>()?;
+        let path = object_path(&self.root, &store.path)?;
+        let bytes = self.rt.block_on(self.store.get_ranges(&path, &ranges))?;
+        let slices: Vec<&[u8]> = bytes.iter().map(Bytes::as_ref).collect();
+        Ok(index.decode_genes(genes, &slices, cells_to_keep, data_layer)?)
     }
 
     /// Fetch the chunks of some cells of a loaded shard.
@@ -379,16 +459,37 @@ pub(crate) fn to_sc(e: BxAtlasError) -> ScDataErrors {
     }
 }
 
-/// The gene-major reads this cell-major backend cannot serve.
+/// Split a CSC with both layers into gene chunks.
+///
+/// ### Params
+///
+/// * `csc` - Raw counts in `data`, normalised in `data_2`, one column per
+///   entry of `genes`
+/// * `genes` - Original index of every column
 ///
 /// ### Returns
 ///
-/// [`ScDataErrors::ReaderModeMismatch`].
-pub(crate) fn no_genes<T>() -> Result<T, ScDataErrors> {
-    Err(ScDataErrors::ReaderModeMismatch {
-        actual: "cell-based",
-        requested: "gene-based",
-    })
+/// One chunk per column.
+pub(crate) fn csc_to_chunks(
+    csc: &CompressedSparseData2<u32, f32>,
+    genes: &[usize],
+) -> Vec<CscGeneChunk> {
+    let norm = csc.data_2.as_deref().unwrap_or(&[]);
+    genes
+        .iter()
+        .enumerate()
+        .map(|(col, &gene)| {
+            let span = csc.indptr[col] as usize..csc.indptr[col + 1] as usize;
+            CscGeneChunk {
+                data_raw: RawCounts::from_u32_auto(&csc.data[span.clone()]),
+                data_norm: norm.get(span.clone()).unwrap_or(&[]).to_vec(),
+                nnz: span.len(),
+                indices: csc.indices[span].to_vec(),
+                original_index: gene,
+                to_keep: true,
+            }
+        })
+        .collect()
 }
 
 /// Split a raw count CSR into cell chunks, the normalised layer derived as
@@ -438,8 +539,12 @@ impl SingleCellReading for Experiment {
         ))
     }
 
-    fn read_gene_parallel(&self, _: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
-        no_genes()
+    /// Read genes as chunks from the gene-major copy.
+    fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
+        let csc = self
+            .read_genes::<u32>(indices, None, &DataLayerReturn::BothLayers)
+            .map_err(to_sc)?;
+        Ok(csc_to_chunks(&csc, indices))
     }
 
     fn read_cells_sparse<T>(
@@ -455,14 +560,15 @@ impl SingleCellReading for Experiment {
 
     fn read_genes_sparse<T>(
         &self,
-        _: &[usize],
-        _: Option<&IndexSet<u32>>,
-        _: &DataLayerReturn,
+        indices: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
     ) -> Result<CompressedSparseData2<T, f32>, ScDataErrors>
     where
         T: BixverseNumeric + FromPrimitive,
     {
-        no_genes()
+        self.read_genes(indices, cells_to_keep, data_layer)
+            .map_err(to_sc)
     }
 
     fn dims(&self) -> StoreDims {
@@ -572,10 +678,24 @@ mod tests {
             );
             assert_eq!(g.original_index, w.original_index);
         }
-        assert!(matches!(
-            e.read_gene_parallel(&[0]),
-            Err(ScDataErrors::ReaderModeMismatch { .. })
-        ));
+
+        // gene reads over object_store equal the gene store read locally
+        let local =
+            ParallelSparseReader::new(&exp.join("ms/rna/genes.bx").to_string_lossy()).unwrap();
+        let genes = [12, 0, 5, 5];
+        let keep: IndexSet<u32> = [20u32, 3, 7].into_iter().collect();
+        for k in [None, Some(&keep)] {
+            let got = e
+                .read_genes_sparse::<u32>(&genes, k, &DataLayerReturn::BothLayers)
+                .unwrap();
+            let want = local
+                .read_genes_sparse::<u32>(&genes, k, &DataLayerReturn::BothLayers)
+                .unwrap();
+            assert_eq!((got.indptr, got.indices), (want.indptr, want.indices));
+            assert_eq!((got.data, got.data_2), (want.data, want.data_2));
+        }
+        let err = e.read_genes::<u32>(&[13], None, &DataLayerReturn::Raw);
+        assert!(matches!(err, Err(BxAtlasError::InvalidArgument(_))));
     }
 
     #[test]

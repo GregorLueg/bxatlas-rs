@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
-use crate::remote::{Experiment, csr_to_chunks, gather_rows, no_genes, to_sc};
+use crate::remote::{Experiment, csc_to_chunks, csr_to_chunks, gather_rows, to_sc};
 
 /// Cells read and written per batch when materialising. Read memory scales
 /// with it; larger batches were no faster.
@@ -195,6 +195,134 @@ impl Atlas {
         Ok(gather_rows(&rows, &parts, self.n_genes))
     }
 
+    /// Read universe genes from the experiments' gene-major copies into one
+    /// CSC matrix.
+    ///
+    /// A gene an experiment did not measure has no entries for that
+    /// experiment's cells; the presence table tells "not measured" from zero.
+    /// Rows within a column ascend.
+    ///
+    /// ### Params
+    ///
+    /// * `genes` - Universe gene ids, in output column order
+    /// * `cells_to_keep` - Dense cell indices to keep, in output row order, or
+    ///   `None` for all cells
+    /// * `data_layer` - Which layer(s) to materialise
+    ///
+    /// ### Returns
+    ///
+    /// CSC of shape `(cells, genes.len())`, or an error for an index out of
+    /// range, an experiment without a gene store, or a failed read.
+    pub fn read_genes<T>(
+        &self,
+        genes: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
+    ) -> Result<CompressedSparseData2<T, f32>, BxAtlasError>
+    where
+        T: BixverseNumeric + FromPrimitive,
+    {
+        if let Some(&g) = genes.iter().find(|&&g| g >= self.n_genes) {
+            return Err(BxAtlasError::InvalidArgument(format!(
+                "gene {g} out of range for {} genes",
+                self.n_genes
+            )));
+        }
+        let n_cells = self.n_cells();
+        let n_exp = self.entries.len();
+
+        // per experiment: local cells to keep, and the output row of each
+        let mut keeps: Vec<IndexSet<u32>> = vec![IndexSet::new(); n_exp];
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); n_exp];
+        if let Some(keep) = cells_to_keep {
+            for (row, &c) in keep.iter().enumerate() {
+                let c = c as usize;
+                if c >= n_cells {
+                    return Err(BxAtlasError::CellOutOfRange { cell: c, n_cells });
+                }
+                let e = self.offsets.partition_point(|&o| o <= c) - 1;
+                keeps[e].insert((c - self.offsets[e]) as u32);
+                rows[e].push(row as u32);
+            }
+        }
+        let touched: Vec<usize> = (0..n_exp)
+            .filter(|&e| match cells_to_keep {
+                Some(_) => !keeps[e].is_empty(),
+                None => self.entries[e].meta.n_cells > 0,
+            })
+            .collect();
+
+        // per touched experiment: output column of each local gene read
+        let parts = touched
+            .par_iter()
+            .map(|&e| {
+                let map = &self.entries[e].meta.gene_map;
+                let (cols, local): (Vec<usize>, Vec<usize>) = genes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(j, &g)| map.binary_search(&(g as u32)).ok().map(|l| (j, l)))
+                    .unzip();
+                let keep = cells_to_keep.map(|_| &keeps[e]);
+                let part = self
+                    .experiment(e)?
+                    .read_genes::<T>(&local, keep, data_layer)?;
+                Ok((cols, part))
+            })
+            .collect::<Result<Vec<_>, BxAtlasError>>()?;
+
+        // (part, column within part) per output column
+        let mut sources: Vec<Vec<(usize, usize)>> = vec![Vec::new(); genes.len()];
+        for (p, (cols, _)) in parts.iter().enumerate() {
+            for (k, &j) in cols.iter().enumerate() {
+                sources[j].push((p, k));
+            }
+        }
+        let has_raw = parts.iter().any(|(_, p)| !p.data.is_empty());
+        let has_norm = parts.iter().any(|(_, p)| p.data_2.is_some());
+        let mut data = Vec::new();
+        let mut data_2 = has_norm.then(Vec::new);
+        let mut indices = Vec::new();
+        let mut indptr = Vec::with_capacity(genes.len() + 1);
+        indptr.push(0u32);
+        let mut entries: Vec<(u32, usize, usize)> = Vec::new();
+        for src in &sources {
+            // (output row, part, position in part)
+            entries.clear();
+            for &(p, k) in src {
+                let e = touched[p];
+                let part = &parts[p].1;
+                for pos in part.indptr[k] as usize..part.indptr[k + 1] as usize {
+                    let local = part.indices[pos] as usize;
+                    let row = match cells_to_keep {
+                        Some(_) => rows[e][local],
+                        None => (self.offsets[e] + local) as u32,
+                    };
+                    entries.push((row, p, pos));
+                }
+            }
+            entries.sort_unstable_by_key(|&(row, _, _)| row);
+            for &(row, p, pos) in &entries {
+                let part = &parts[p].1;
+                indices.push(row);
+                if has_raw {
+                    data.push(part.data[pos]);
+                }
+                if let (Some(out), Some(norm)) = (data_2.as_mut(), part.data_2.as_ref()) {
+                    out.push(norm[pos]);
+                }
+            }
+            indptr.push(indices.len() as u32);
+        }
+        Ok(CompressedSparseData2 {
+            data,
+            indices,
+            indptr,
+            cs_type: CompressedSparseFormat::Csc,
+            data_2,
+            shape: (cells_to_keep.map_or(n_cells, IndexSet::len), genes.len()),
+        })
+    }
+
     /// The reader of an experiment, opened and checked on first use.
     ///
     /// ### Params
@@ -204,7 +332,9 @@ impl Atlas {
     /// ### Returns
     ///
     /// The reader, or [`BxAtlasError::ManifestInvalid`] when the manifest
-    /// disagrees with the catalogue on cells or genes.
+    /// disagrees with the catalogue on cells or genes, or with the atlas on
+    /// the target size (the stored normalised layer would differ from the
+    /// one the atlas derives).
     fn experiment(&self, e: usize) -> Result<&Experiment, BxAtlasError> {
         let entry = &self.entries[e];
         if let Some(exp) = entry.exp.get() {
@@ -212,7 +342,8 @@ impl Atlas {
         }
         let exp = Experiment::open(&entry.meta.url)?;
         let m = exp.manifest();
-        let n_genes = m.measurement(RNA)?.n_genes;
+        let ms = m.measurement(RNA)?;
+        let n_genes = ms.n_genes;
         if m.n_cells != entry.meta.n_cells || n_genes != entry.meta.gene_map.len() {
             return Err(BxAtlasError::ManifestInvalid(format!(
                 "{}: manifest has {} cells and {n_genes} genes, catalogue {} and {}",
@@ -220,6 +351,12 @@ impl Atlas {
                 m.n_cells,
                 entry.meta.n_cells,
                 entry.meta.gene_map.len()
+            )));
+        }
+        if ms.target_size != self.target_size {
+            return Err(BxAtlasError::ManifestInvalid(format!(
+                "{}: target size {}, atlas {}",
+                entry.meta.url, ms.target_size, self.target_size
             )));
         }
         // a concurrent open may have won; keep whichever landed first
@@ -294,8 +431,12 @@ impl SingleCellReading for Atlas {
         Ok(csr_to_chunks(&csr, indices, self.target_size))
     }
 
-    fn read_gene_parallel(&self, _: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
-        no_genes()
+    /// Read universe genes as chunks over all cells.
+    fn read_gene_parallel(&self, indices: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
+        let csc = self
+            .read_genes::<u32>(indices, None, &DataLayerReturn::BothLayers)
+            .map_err(to_sc)?;
+        Ok(csc_to_chunks(&csc, indices))
     }
 
     fn read_cells_sparse<T>(
@@ -311,14 +452,15 @@ impl SingleCellReading for Atlas {
 
     fn read_genes_sparse<T>(
         &self,
-        _: &[usize],
-        _: Option<&IndexSet<u32>>,
-        _: &DataLayerReturn,
+        indices: &[usize],
+        cells_to_keep: Option<&IndexSet<u32>>,
+        data_layer: &DataLayerReturn,
     ) -> Result<CompressedSparseData2<T, f32>, ScDataErrors>
     where
         T: BixverseNumeric + FromPrimitive,
     {
-        no_genes()
+        self.read_genes(indices, cells_to_keep, data_layer)
+            .map_err(to_sc)
     }
 
     fn dims(&self) -> StoreDims {
@@ -434,10 +576,6 @@ mod tests {
             assert_eq!(chunk.library_size, want.library_size, "cell {c}");
             assert_eq!(chunk.original_index, c);
         }
-        assert!(matches!(
-            atlas.read_gene_parallel(&[0]),
-            Err(ScDataErrors::ReaderModeMismatch { .. })
-        ));
     }
 
     #[test]
@@ -478,6 +616,44 @@ mod tests {
         let atlas = Atlas::new(refs, 20, 1e4).unwrap();
         let err = atlas.read_cells::<u32>(&[30], &DataLayerReturn::Raw);
         assert!(matches!(err, Err(BxAtlasError::ManifestInvalid(_))));
+    }
+
+    #[test]
+    fn test_atlas_genes_match_materialised_gene_file() {
+        let (dir, _, atlas) = setup();
+        let genes: Vec<usize> = (0..20).rev().collect();
+        for cells in [(0..40).collect::<Vec<usize>>(), vec![35, 2, 24, 11, 0, 39]] {
+            let out = dir.path().join(format!("local{}", cells.len()));
+            materialise(&atlas, &cells, &out, None).unwrap();
+            let local = ParallelSparseReader::new(&out.join(GENES_FILE).to_string_lossy()).unwrap();
+            let keep: IndexSet<u32> = cells.iter().map(|&c| c as u32).collect();
+            for layer in [DataLayerReturn::Raw, DataLayerReturn::BothLayers] {
+                let got = atlas
+                    .read_genes::<u32>(&genes, Some(&keep), &layer)
+                    .unwrap();
+                let want = local
+                    .read_genes_sparse::<u32>(&genes, None, &layer)
+                    .unwrap();
+                assert_eq!(got.shape, want.shape);
+                assert_eq!(got.indptr, want.indptr);
+                assert_eq!(got.indices, want.indices);
+                assert_eq!(got.data, want.data);
+                assert_eq!(got.data_2, want.data_2);
+            }
+        }
+        // no experiment measured genes 15, 17, 19
+        let none = atlas
+            .read_genes::<u32>(&[15, 17, 19], None, &DataLayerReturn::Raw)
+            .unwrap();
+        assert_eq!(none.shape, (40, 3));
+        assert!(none.indices.is_empty());
+
+        let chunks = atlas.read_gene_parallel(&[4]).unwrap();
+        let csc = atlas
+            .read_genes::<u32>(&[4], None, &DataLayerReturn::BothLayers)
+            .unwrap();
+        assert_eq!(chunks[0].indices, csc.indices);
+        assert_eq!(chunks[0].data_norm, csc.data_2.unwrap());
     }
 
     #[test]

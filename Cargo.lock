@@ -115,9 +115,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bixverse-sc-data"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac19d1fc84be9b73bc4a32d1b84bd395a8ef930f73dd42babf85ebafd8292e81"
+version = "0.13.1"
 dependencies = [
  "approx",
  "bincode",
@@ -149,9 +147,7 @@ dependencies = [
 
 [[package]]
 name = "bixverse-sparse"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44ba881f2471d261d33c767bc7f0e44dc23e7b9b710f251f7f12735c07f1b2dd"
+version = "0.13.1"
 dependencies = [
  "bincode",
  "num-traits",

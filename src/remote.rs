@@ -476,7 +476,7 @@ pub(crate) fn csc_to_chunks(
 ) -> Vec<CscGeneChunk> {
     let norm = csc.data_2.as_deref().unwrap_or(&[]);
     genes
-        .iter()
+        .par_iter()
         .enumerate()
         .map(|(col, &gene)| {
             let span = csc.indptr[col] as usize..csc.indptr[col + 1] as usize;

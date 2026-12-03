@@ -279,37 +279,55 @@ impl Atlas {
         }
         let has_raw = parts.iter().any(|(_, p)| !p.data.is_empty());
         let has_norm = parts.iter().any(|(_, p)| p.data_2.is_some());
-        let mut data = Vec::new();
-        let mut data_2 = has_norm.then(Vec::new);
-        let mut indices = Vec::new();
+        let merged: Vec<(Vec<u32>, Vec<T>, Vec<f32>)> =
+            sources
+                .par_iter()
+                .map(|src| {
+                    let (mut idx, mut raw, mut norm) = (Vec::new(), Vec::new(), Vec::new());
+                    for &(p, k) in src {
+                        let e = touched[p];
+                        let part = &parts[p].1;
+                        let span = part.indptr[k] as usize..part.indptr[k + 1] as usize;
+                        idx.extend(part.indices[span.clone()].iter().map(
+                            |&l| match cells_to_keep {
+                                Some(_) => rows[e][l as usize],
+                                None => (self.offsets[e] + l as usize) as u32,
+                            },
+                        ));
+                        if has_raw {
+                            raw.extend_from_slice(&part.data[span.clone()]);
+                        }
+                        if let Some(n) = part.data_2.as_ref() {
+                            norm.extend_from_slice(&n[span]);
+                        }
+                    }
+                    // each part's rows ascend and parts come in experiment order,
+                    // so only a cell subset can interleave them
+                    if !idx.is_sorted() {
+                        let mut order: Vec<usize> = (0..idx.len()).collect();
+                        order.sort_unstable_by_key(|&i| idx[i]);
+                        idx = order.iter().map(|&i| idx[i]).collect();
+                        if has_raw {
+                            raw = order.iter().map(|&i| raw[i]).collect();
+                        }
+                        if has_norm {
+                            norm = order.iter().map(|&i| norm[i]).collect();
+                        }
+                    }
+                    (idx, raw, norm)
+                })
+                .collect();
+        let nnz = merged.iter().map(|(idx, _, _)| idx.len()).sum();
+        let mut indices = Vec::with_capacity(nnz);
+        let mut data = Vec::with_capacity(if has_raw { nnz } else { 0 });
+        let mut data_2 = has_norm.then(|| Vec::with_capacity(nnz));
         let mut indptr = Vec::with_capacity(genes.len() + 1);
         indptr.push(0u32);
-        let mut entries: Vec<(u32, usize, usize)> = Vec::new();
-        for src in &sources {
-            // (output row, part, position in part)
-            entries.clear();
-            for &(p, k) in src {
-                let e = touched[p];
-                let part = &parts[p].1;
-                for pos in part.indptr[k] as usize..part.indptr[k + 1] as usize {
-                    let local = part.indices[pos] as usize;
-                    let row = match cells_to_keep {
-                        Some(_) => rows[e][local],
-                        None => (self.offsets[e] + local) as u32,
-                    };
-                    entries.push((row, p, pos));
-                }
-            }
-            entries.sort_unstable_by_key(|&(row, _, _)| row);
-            for &(row, p, pos) in &entries {
-                let part = &parts[p].1;
-                indices.push(row);
-                if has_raw {
-                    data.push(part.data[pos]);
-                }
-                if let (Some(out), Some(norm)) = (data_2.as_mut(), part.data_2.as_ref()) {
-                    out.push(norm[pos]);
-                }
+        for (idx, raw, norm) in merged {
+            indices.extend_from_slice(&idx);
+            data.extend_from_slice(&raw);
+            if let Some(out) = data_2.as_mut() {
+                out.extend_from_slice(&norm);
             }
             indptr.push(indices.len() as u32);
         }

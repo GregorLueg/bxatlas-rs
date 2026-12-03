@@ -64,7 +64,8 @@ stores. One request for the manifest, then range reads.
 row-group statistics through range reads, and DuckDB and polars read it off
 S3 directly. Feather (Arrow IPC) is faster to open locally but has no
 row-group pruning worth the name over HTTP. Feather stays on the table for
-the materialised local copy only.
+the materialised local copy only. Polars on the Python side writes obs and
+var (decided 2026-12-03); Rust takes no parquet dependency.
 
 ## 3. The binary format
 

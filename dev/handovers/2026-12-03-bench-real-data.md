@@ -37,13 +37,27 @@ h5ad through `prepare.py` and `run.py`) is done.
 ## Known problem
 
 - Request and byte counts from `mc admin trace` are truncated once a run
-  makes about 160 S3 calls (rows marked † in the results). Wall times and
-  verification are unaffected. Cause not established.
+  makes about 160 S3 calls (rows marked † in the results). MinIO only; the
+  bxatlas reader now counts its own traffic, so it does not depend on the
+  trace. Cause not established.
+
+## Update: real S3 on EC2
+
+- Results: `dev/bench-2026-12-03-dejong-s3-ec2.md`. All four contenders on
+  S3 from an `r5.2xlarge` in eu-west-2, quiet machine, 100k and all 972k
+  cells. bxatlas fastest on every workload at both sizes; full scan at 972k
+  3.6x Zarr, 4.1x TileDB. Data on S3 under
+  `s3://cosyne-public-processed-data/gbm/bxatlas-bench/`.
+- New: `run.py` and `prepare.py` target AWS S3 (`--prefix`, `--bucket
+  s3://...`); the bxatlas reader counts its own requests and bytes
+  (`Experiment.io_stats`). Client and MinIO server counts agree at 100k.
 
 ## Next
 
-1. Count requests and bytes client side, or fix the trace, before quoting
-   traffic from a large run.
-2. Rerun 300k on a quiet machine.
-3. Real S3 in-region on a 64 GB or larger machine, which also allows a
-   full-size Zarr and TileDB baseline.
+1. Time fetch and decode of one `full` batch: full-scan throughput is
+   80 MiB/s, and whole-shard single GETs over sequential 50k-cell batches are
+   the untested suspect.
+2. Pick a coalescing gap for S3 instead of the 1 MiB default: `rand_1`
+   fetches 73 times the bytes it needs.
+3. Traffic for Zarr and TileDB on S3; peak RSS without the inherited floor.
+4. Shard size (Gregor's) after 1 and 2.

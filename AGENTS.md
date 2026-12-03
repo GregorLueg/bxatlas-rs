@@ -58,8 +58,13 @@ uv run ty check
 ```
 
 HDF5: the Python bindings build libhdf5 from source (`hdf5-static`), so
-they need cmake, not an installed HDF5. The first build takes about a minute
-longer. The root crate's `h5` feature links a system libhdf5 instead (found
+they need cmake 3.26 or newer, not an installed HDF5 (Ubuntu 22.04 ships
+3.22; `uv tool install cmake` gets a current one). The first build takes
+about a minute longer.
+
+Python: 3.11 to 3.14. uv picks the newest Python it can find, and h5py has no
+wheel for 3.15, so a fresh machine needs `uv python pin 3.13` in `python/`
+before `uv sync`. The root crate's `h5` feature links a system libhdf5 instead (found
 via `HDF5_DIR` or pkg-config); default features need neither.
 
 ## Style guides

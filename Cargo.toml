@@ -13,9 +13,7 @@ publish = false
 name = "bxatlas"
 
 [dependencies]
-# PoC only: CellChunkIndex is not on crates.io yet. Back to a version once
-# the branch is released.
-bixverse-sc-data = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-bxatlas-seacell-fix", default-features = false }
+bixverse-sc-data = { version = "0.13.0", default-features = false }
 bytes = "1.12.2"
 futures = "0.3.34"
 indexmap = "2.14.2"

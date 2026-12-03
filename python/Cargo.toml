@@ -18,7 +18,7 @@ crate-type = ["cdylib"]
 bxatlas-rs = { path = "..", features = ["cloud", "h5"] }
 # Same source as the root Cargo.toml. hdf5-static builds libhdf5 from source
 # (needs cmake), so neither CI runners nor wheel users need HDF5 installed.
-bixverse-sc-data = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-bxatlas-seacell-fix", default-features = false, features = ["h5", "hdf5-static"] }
+bixverse-sc-data = { version = "0.13.0", default-features = false, features = ["h5", "hdf5-static"] }
 numpy = "0.29"
 pyo3 = { version = "0.29", features = ["extension-module", "abi3-py311"] }
 

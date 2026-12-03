@@ -106,10 +106,11 @@ def _contenders(name: str) -> dict[str, tuple[list[str], str]]:
         )
         for cps in report["bxatlas"]
     }
-    out["zarr"] = (
-        [sys.executable, str(HERE / "zarr" / "read.py")],
-        f"s3://atlas/{name}/zarr",
-    )
+    if "zarr" in report:
+        out["zarr"] = (
+            [sys.executable, str(HERE / "zarr" / "read.py")],
+            f"s3://atlas/{name}/zarr",
+        )
     if "tiledb" in report:
         out["tiledb"] = (
             ["uv", "run", "--quiet", str(HERE / "tiledb" / "read.py")],

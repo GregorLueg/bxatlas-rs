@@ -8,7 +8,9 @@
 
 use bixverse_sc_data::prelude::*;
 use bixverse_sc_data::store::gene_file::{GENE_FILE_BYTES_PER_NNZ, write_gene_file};
+use bixverse_sc_data::store::reader::StoreDims;
 use bixverse_sc_data::store::writer::{CellGeneSparseWriter, write_cell_chunks_parallel};
+use indexmap::IndexSet;
 use num_traits::FromPrimitive;
 use rayon::prelude::*;
 use std::fs;
@@ -17,7 +19,7 @@ use std::sync::OnceLock;
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
-use crate::remote::{Experiment, gather_rows};
+use crate::remote::{Experiment, csr_to_chunks, gather_rows, no_genes, to_sc};
 
 /// Cells read and written per batch when materialising. Read memory scales
 /// with it; larger batches were no faster.
@@ -59,6 +61,8 @@ pub struct Atlas {
     offsets: Vec<usize>,
     /// Genes in the universe.
     n_genes: usize,
+    /// Log-CPM target of the normalised layer the atlas hands out.
+    target_size: f32,
 }
 
 impl Atlas {
@@ -68,13 +72,19 @@ impl Atlas {
     ///
     /// * `experiments` - Experiments, in the order of the dense cell index
     /// * `n_genes` - Genes in the universe
+    /// * `target_size` - Log-CPM target for the normalised layer, applied to
+    ///   every experiment alike
     ///
     /// ### Returns
     ///
     /// The atlas, or [`BxAtlasError::InvalidArgument`] for a gene map that is
     /// not strictly increasing or points past the universe. The monotone map
     /// keeps remapped rows sorted without a sort per cell.
-    pub fn new(experiments: Vec<ExperimentRef>, n_genes: usize) -> Result<Self, BxAtlasError> {
+    pub fn new(
+        experiments: Vec<ExperimentRef>,
+        n_genes: usize,
+        target_size: f32,
+    ) -> Result<Self, BxAtlasError> {
         for e in &experiments {
             let increasing = e.gene_map.windows(2).all(|w| w[0] < w[1]);
             let in_range = e.gene_map.last().is_none_or(|&g| (g as usize) < n_genes);
@@ -99,6 +109,7 @@ impl Atlas {
                 .collect(),
             offsets,
             n_genes,
+            target_size,
         })
     }
 
@@ -222,14 +233,14 @@ impl Atlas {
 ///
 /// Cells are re-encoded, since experiments differ in their local gene space.
 /// The normalised layer is recomputed from the raw counts as log-CPM against
-/// `target_size`, with library sizes over each experiment's native genes.
+/// the atlas target size, with library sizes over each experiment's native
+/// genes.
 ///
 /// ### Params
 ///
 /// * `atlas` - The atlas
 /// * `cells` - Dense cell indices; output cell `i` is `cells[i]`
 /// * `out_dir` - Store directory, created if missing
-/// * `target_size` - Log-CPM target
 /// * `gene_file_mem_bytes` - Budget for the phase buffers of the gene file
 ///   build, `None` for [`DEFAULT_GENE_FILE_MEM_BYTES`]. Tighter budgets mean
 ///   more phases, each decoding the cell file again. `usize::MAX` builds it in
@@ -242,30 +253,25 @@ pub fn materialise(
     atlas: &Atlas,
     cells: &[usize],
     out_dir: &Path,
-    target_size: f32,
     gene_file_mem_bytes: Option<usize>,
 ) -> Result<(), BxAtlasError> {
     let budget = gene_file_mem_bytes.unwrap_or(DEFAULT_GENE_FILE_MEM_BYTES);
     let max_nnz = (budget / GENE_FILE_BYTES_PER_NNZ).max(1);
     fs::create_dir_all(out_dir)?;
     let cell_path = out_dir.join(CELLS_FILE);
-    let mut writer =
-        CellGeneSparseWriter::new(&cell_path, true, cells.len(), atlas.n_genes, target_size)?;
+    let mut writer = CellGeneSparseWriter::new(
+        &cell_path,
+        true,
+        cells.len(),
+        atlas.n_genes,
+        atlas.target_size,
+    )?;
     for (b, batch) in cells.chunks(MATERIALISE_BATCH).enumerate() {
-        let csr = atlas.read_cells::<u32>(batch, &DataLayerReturn::Raw)?;
-        let chunks: Vec<CsrCellChunk> = (0..batch.len())
-            .into_par_iter()
-            .map(|row| {
-                let span = csr.indptr[row] as usize..csr.indptr[row + 1] as usize;
-                CsrCellChunk::from_data(
-                    &csr.data[span.clone()],
-                    &csr.indices[span],
-                    b * MATERIALISE_BATCH + row,
-                    target_size,
-                    true,
-                )
-            })
-            .collect();
+        let mut chunks = atlas.read_cells_parallel(batch)?;
+        // the local store numbers its cells 0..cells.len()
+        for (row, chunk) in chunks.iter_mut().enumerate() {
+            chunk.original_index = b * MATERIALISE_BATCH + row;
+        }
         write_cell_chunks_parallel(&chunks, &mut writer)?;
     }
     writer.finalise()?;
@@ -276,6 +282,60 @@ pub fn materialise(
         false,
     )?;
     Ok(())
+}
+
+impl SingleCellReading for Atlas {
+    /// Read cells as chunks over the universe genes; the normalised layer is
+    /// derived with the atlas target size.
+    fn read_cells_parallel(&self, indices: &[usize]) -> Result<Vec<CsrCellChunk>, ScDataErrors> {
+        let csr = self
+            .read_cells::<u32>(indices, &DataLayerReturn::Raw)
+            .map_err(to_sc)?;
+        Ok(csr_to_chunks(&csr, indices, self.target_size))
+    }
+
+    fn read_gene_parallel(&self, _: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {
+        no_genes()
+    }
+
+    fn read_cells_sparse<T>(
+        &self,
+        indices: &[usize],
+        data_layer: &DataLayerReturn,
+    ) -> Result<CompressedSparseData2<T, f32>, ScDataErrors>
+    where
+        T: BixverseNumeric + FromPrimitive,
+    {
+        self.read_cells(indices, data_layer).map_err(to_sc)
+    }
+
+    fn read_genes_sparse<T>(
+        &self,
+        _: &[usize],
+        _: Option<&IndexSet<u32>>,
+        _: &DataLayerReturn,
+    ) -> Result<CompressedSparseData2<T, f32>, ScDataErrors>
+    where
+        T: BixverseNumeric + FromPrimitive,
+    {
+        no_genes()
+    }
+
+    fn dims(&self) -> StoreDims {
+        StoreDims {
+            total_cells: self.n_cells(),
+            total_genes: self.n_genes,
+            cell_based: true,
+        }
+    }
+
+    fn is_cell_based(&self) -> bool {
+        true
+    }
+
+    fn target_size(&self) -> Option<f32> {
+        Some(self.target_size)
+    }
 }
 
 ///////////
@@ -313,7 +373,7 @@ mod tests {
                 gene_map,
             });
         }
-        (dir, srcs, Atlas::new(refs, 20).unwrap())
+        (dir, srcs, Atlas::new(refs, 20, 1e4).unwrap())
     }
 
     /// The expected universe-space row of a dense cell, from the sources.
@@ -357,6 +417,30 @@ mod tests {
     }
 
     #[test]
+    fn test_atlas_trait_dims_and_chunks() {
+        let (_dir, srcs, atlas) = setup();
+        let dims = atlas.dims();
+        assert_eq!((dims.total_cells, dims.total_genes), (40, 20));
+        assert!(dims.cell_based && atlas.is_cell_based());
+        assert_eq!(SingleCellReading::target_size(&atlas), Some(1e4));
+
+        let cells = [24, 3, 39];
+        let chunks = atlas.read_cells_parallel(&cells).unwrap();
+        for (chunk, &c) in chunks.iter().zip(&cells) {
+            let (genes, counts) = expected_row(&atlas, &srcs, c);
+            let want = CsrCellChunk::from_data(&counts, &genes, c, 1e4, true);
+            assert_eq!(chunk.indices, want.indices, "cell {c}");
+            assert_eq!(chunk.data_norm, want.data_norm, "cell {c}");
+            assert_eq!(chunk.library_size, want.library_size, "cell {c}");
+            assert_eq!(chunk.original_index, c);
+        }
+        assert!(matches!(
+            atlas.read_gene_parallel(&[0]),
+            Err(ScDataErrors::ReaderModeMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn test_atlas_rejects_bad_gene_map_and_range() {
         let bad = |gene_map: Vec<u32>| {
             Atlas::new(
@@ -366,6 +450,7 @@ mod tests {
                     gene_map,
                 }],
                 5,
+                1e4,
             )
         };
         assert!(matches!(
@@ -390,7 +475,7 @@ mod tests {
         let (_dir, _, atlas) = setup();
         let mut refs: Vec<ExperimentRef> = atlas.entries.iter().map(|e| e.meta.clone()).collect();
         refs[1].n_cells = 16;
-        let atlas = Atlas::new(refs, 20).unwrap();
+        let atlas = Atlas::new(refs, 20, 1e4).unwrap();
         let err = atlas.read_cells::<u32>(&[30], &DataLayerReturn::Raw);
         assert!(matches!(err, Err(BxAtlasError::ManifestInvalid(_))));
     }
@@ -400,11 +485,11 @@ mod tests {
         let (dir, srcs, atlas) = setup();
         let cells: Vec<usize> = vec![35, 2, 24, 11, 0, 39];
         let out = dir.path().join("local");
-        materialise(&atlas, &cells, &out, 1e4, None).unwrap();
+        materialise(&atlas, &cells, &out, None).unwrap();
 
         // a budget of a few nnz forces many phases and must not change the bytes
         let tight = dir.path().join("tight");
-        materialise(&atlas, &cells, &tight, 1e4, Some(64)).unwrap();
+        materialise(&atlas, &cells, &tight, Some(64)).unwrap();
         for f in [CELLS_FILE, GENES_FILE] {
             assert_eq!(
                 fs::read(out.join(f)).unwrap(),

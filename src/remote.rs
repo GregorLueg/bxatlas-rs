@@ -17,6 +17,7 @@ use indexmap::IndexSet;
 use num_traits::FromPrimitive;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
+use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 
 use crate::errors::BxAtlasError;
@@ -26,6 +27,27 @@ use crate::manifest::{MANIFEST_FILE, Manifest};
 /// Shards fetched at the same time. Each shard request is itself split into
 /// up to ten parallel range requests by `object_store`. Not tuned.
 const SHARD_CONCURRENCY: usize = 16;
+
+/// Drives the requests behind the synchronous API, shared by every
+/// experiment in the process: one worker pool, not one per experiment.
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// The shared runtime, built on first use.
+///
+/// ### Returns
+///
+/// The runtime, or the IO error from building it.
+fn runtime() -> Result<&'static tokio::runtime::Runtime, BxAtlasError> {
+    if let Some(rt) = RUNTIME.get() {
+        return Ok(rt);
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // a concurrent first call may have won; its runtime is as good
+    let _ = RUNTIME.set(rt);
+    Ok(RUNTIME.get().expect("set above"))
+}
 
 /// An experiment opened for reading.
 pub struct Experiment {
@@ -37,8 +59,8 @@ pub struct Experiment {
     manifest: Manifest,
     /// Chunk offsets per shard of the `rna` measurement, filled on first use.
     shards: Vec<OnceLock<CellChunkIndex>>,
-    /// Drives the requests behind the synchronous API.
-    rt: tokio::runtime::Runtime,
+    /// The shared runtime, see [`runtime`].
+    rt: &'static tokio::runtime::Runtime,
 }
 
 impl Experiment {
@@ -54,9 +76,7 @@ impl Experiment {
     ///
     /// The experiment, or an error for a missing or invalid manifest.
     pub fn open(url: &str) -> Result<Self, BxAtlasError> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
+        let rt = runtime()?;
         let (store, root) = store_for(url)?;
         let path = object_path(&root, MANIFEST_FILE)?;
         let bytes = rt.block_on(async { store.get(&path).await?.bytes().await })?;
@@ -352,7 +372,7 @@ fn object_path(root: &str, rel: &str) -> Result<ObjectPath, BxAtlasError> {
 /// ### Returns
 ///
 /// The upstream error, unchanged when it was one.
-fn to_sc(e: BxAtlasError) -> ScDataErrors {
+pub(crate) fn to_sc(e: BxAtlasError) -> ScDataErrors {
     match e {
         BxAtlasError::ScData(e) => e,
         e => ScDataErrors::BinaryIo(std::io::Error::other(e)),
@@ -364,11 +384,44 @@ fn to_sc(e: BxAtlasError) -> ScDataErrors {
 /// ### Returns
 ///
 /// [`ScDataErrors::ReaderModeMismatch`].
-fn no_genes<T>() -> Result<T, ScDataErrors> {
+pub(crate) fn no_genes<T>() -> Result<T, ScDataErrors> {
     Err(ScDataErrors::ReaderModeMismatch {
         actual: "cell-based",
         requested: "gene-based",
     })
+}
+
+/// Split a raw count CSR into cell chunks, the normalised layer derived as
+/// log-CPM against `target`.
+///
+/// ### Params
+///
+/// * `csr` - Raw counts, one row per entry of `indices`
+/// * `indices` - Original index of every row
+/// * `target` - Log-CPM target
+///
+/// ### Returns
+///
+/// One chunk per row.
+pub(crate) fn csr_to_chunks(
+    csr: &CompressedSparseData2<u32, f32>,
+    indices: &[usize],
+    target: f32,
+) -> Vec<CsrCellChunk> {
+    indices
+        .par_iter()
+        .enumerate()
+        .map(|(row, &cell)| {
+            let span = csr.indptr[row] as usize..csr.indptr[row + 1] as usize;
+            CsrCellChunk::from_data(
+                &csr.data[span.clone()],
+                &csr.indices[span],
+                cell,
+                target,
+                true,
+            )
+        })
+        .collect()
 }
 
 impl SingleCellReading for Experiment {
@@ -378,21 +431,11 @@ impl SingleCellReading for Experiment {
         let csr = self
             .read_cells::<u32>(indices, &DataLayerReturn::Raw)
             .map_err(to_sc)?;
-        let target = self.target_size().unwrap_or(0.0);
-        Ok(indices
-            .iter()
-            .enumerate()
-            .map(|(row, &cell)| {
-                let span = csr.indptr[row] as usize..csr.indptr[row + 1] as usize;
-                CsrCellChunk::from_data(
-                    &csr.data[span.clone()],
-                    &csr.indices[span],
-                    cell,
-                    target,
-                    true,
-                )
-            })
-            .collect())
+        Ok(csr_to_chunks(
+            &csr,
+            indices,
+            self.target_size().unwrap_or(0.0),
+        ))
     }
 
     fn read_gene_parallel(&self, _: &[usize]) -> Result<Vec<CscGeneChunk>, ScDataErrors> {

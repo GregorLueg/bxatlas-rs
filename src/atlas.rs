@@ -7,7 +7,7 @@
 //! `offsets[e]..offsets[e + 1]`.
 
 use bixverse_sc_data::prelude::*;
-use bixverse_sc_data::store::gene_file::write_gene_file;
+use bixverse_sc_data::store::gene_file::{GENE_FILE_BYTES_PER_NNZ, write_gene_file};
 use bixverse_sc_data::store::writer::{CellGeneSparseWriter, write_cell_chunks_parallel};
 use num_traits::FromPrimitive;
 use rayon::prelude::*;
@@ -21,6 +21,10 @@ use crate::remote::{Experiment, gather_rows};
 
 /// Cells read and written per batch when materialising. Not tuned.
 const MATERIALISE_BATCH: usize = 10_000;
+
+/// Default phase buffer budget of the gene file build in [`materialise`],
+/// 2 GB.
+pub const DEFAULT_GENE_FILE_MEM_BYTES: usize = 2_000_000_000;
 
 /// File names of a local bixverse store, as the R package expects them.
 pub const CELLS_FILE: &str = "counts_cells.bin";
@@ -225,8 +229,10 @@ impl Atlas {
 /// * `cells` - Dense cell indices; output cell `i` is `cells[i]`
 /// * `out_dir` - Store directory, created if missing
 /// * `target_size` - Log-CPM target
-/// * `max_nnz_in_memory` - Passed to [`write_gene_file`]; `None` builds the
-///   gene file in one phase
+/// * `gene_file_mem_bytes` - Budget for the phase buffers of the gene file
+///   build, `None` for [`DEFAULT_GENE_FILE_MEM_BYTES`]. Tighter budgets mean
+///   more phases, each decoding the cell file again. `usize::MAX` builds it in
+///   one phase.
 ///
 /// ### Returns
 ///
@@ -236,8 +242,10 @@ pub fn materialise(
     cells: &[usize],
     out_dir: &Path,
     target_size: f32,
-    max_nnz_in_memory: Option<usize>,
+    gene_file_mem_bytes: Option<usize>,
 ) -> Result<(), BxAtlasError> {
+    let budget = gene_file_mem_bytes.unwrap_or(DEFAULT_GENE_FILE_MEM_BYTES);
+    let max_nnz = (budget / GENE_FILE_BYTES_PER_NNZ).max(1);
     fs::create_dir_all(out_dir)?;
     let cell_path = out_dir.join(CELLS_FILE);
     let mut writer =
@@ -263,7 +271,7 @@ pub fn materialise(
     write_gene_file(
         &cell_path.to_string_lossy(),
         &out_dir.join(GENES_FILE).to_string_lossy(),
-        max_nnz_in_memory,
+        Some(max_nnz),
         false,
     )?;
     Ok(())
@@ -392,6 +400,16 @@ mod tests {
         let cells: Vec<usize> = vec![35, 2, 24, 11, 0, 39];
         let out = dir.path().join("local");
         materialise(&atlas, &cells, &out, 1e4, None).unwrap();
+
+        // a budget of a few nnz forces many phases and must not change the bytes
+        let tight = dir.path().join("tight");
+        materialise(&atlas, &cells, &tight, 1e4, Some(64)).unwrap();
+        for f in [CELLS_FILE, GENES_FILE] {
+            assert_eq!(
+                fs::read(out.join(f)).unwrap(),
+                fs::read(tight.join(f)).unwrap()
+            );
+        }
 
         let csr_reader =
             ParallelSparseReader::new(&out.join(CELLS_FILE).to_string_lossy()).unwrap();

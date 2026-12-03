@@ -412,7 +412,8 @@ impl Atlas {
 }
 
 /// Write cells of an atlas into a local bixverse store: `counts_cells.bin`
-/// and its gene-major twin `counts_genes.bin`, over the universe genes.
+/// and its gene-major twin `counts_genes.bin`, over the union of the genes
+/// measured by the experiments the cells come from.
 ///
 /// Cells are re-encoded, since experiments differ in their local gene space.
 /// The normalised layer is recomputed from the raw counts as log-CPM against
@@ -431,13 +432,37 @@ impl Atlas {
 ///
 /// ### Returns
 ///
-/// `Ok(())` once both files are written.
+/// The universe gene id of every store gene, ascending, once both files are
+/// written. The caller writes the presence table from it.
 pub fn materialise(
     atlas: &Atlas,
     cells: &[usize],
     out_dir: &Path,
     gene_file_mem_bytes: Option<usize>,
-) -> Result<(), BxAtlasError> {
+) -> Result<Vec<u32>, BxAtlasError> {
+    let n_cells = atlas.n_cells();
+    if let Some(&cell) = cells.iter().find(|&&c| c >= n_cells) {
+        return Err(BxAtlasError::CellOutOfRange { cell, n_cells });
+    }
+    let mut touched = vec![false; atlas.entries.len()];
+    for &c in cells {
+        touched[atlas.offsets.partition_point(|&o| o <= c) - 1] = true;
+    }
+    let mut measured = vec![false; atlas.n_genes];
+    for (e, _) in touched.iter().enumerate().filter(|(_, t)| **t) {
+        for &g in &atlas.entries[e].meta.gene_map {
+            measured[g as usize] = true;
+        }
+    }
+    let genes: Vec<u32> = (0..atlas.n_genes as u32)
+        .filter(|&g| measured[g as usize])
+        .collect();
+    // monotone, so remapped rows stay sorted
+    let mut store_gene = vec![u32::MAX; atlas.n_genes];
+    for (j, &g) in genes.iter().enumerate() {
+        store_gene[g as usize] = j as u32;
+    }
+
     let budget = gene_file_mem_bytes.unwrap_or(DEFAULT_GENE_FILE_MEM_BYTES);
     let max_nnz = (budget / GENE_FILE_BYTES_PER_NNZ).max(1);
     fs::create_dir_all(out_dir)?;
@@ -446,7 +471,7 @@ pub fn materialise(
         &cell_path,
         true,
         cells.len(),
-        atlas.n_genes,
+        genes.len(),
         atlas.target_size,
     )?;
     for (b, batch) in cells.chunks(MATERIALISE_BATCH).enumerate() {
@@ -454,6 +479,10 @@ pub fn materialise(
         // the local store numbers its cells 0..cells.len()
         for (row, chunk) in chunks.iter_mut().enumerate() {
             chunk.original_index = b * MATERIALISE_BATCH + row;
+            chunk
+                .indices
+                .iter_mut()
+                .for_each(|g| *g = store_gene[*g as usize]);
         }
         write_cell_chunks_parallel(&chunks, &mut writer)?;
     }
@@ -464,7 +493,7 @@ pub fn materialise(
         Some(max_nnz),
         false,
     )?;
-    Ok(())
+    Ok(genes)
 }
 
 impl SingleCellReading for Atlas {
@@ -722,21 +751,58 @@ mod tests {
         assert!(matches!(err, Err(BxAtlasError::ManifestInvalid(_))));
     }
 
+    /// Check universe gene chunks from the atlas against a materialised gene
+    /// file. Genes outside the store must come back empty.
+    ///
+    /// ### Params
+    ///
+    /// * `atlas` - The atlas
+    /// * `local` - Reader of the materialised gene file
+    /// * `store_genes` - Universe id of every store gene, from [`materialise`]
+    /// * `genes` - Universe gene ids to read
+    fn check_gene_chunks(
+        atlas: &Atlas,
+        local: &ParallelSparseReader,
+        store_genes: &[u32],
+        genes: &[usize],
+    ) {
+        let got = atlas.read_gene_parallel(genes).unwrap();
+        for (g, &u) in got.iter().zip(genes) {
+            assert_eq!(g.original_index, u);
+            let Ok(j) = store_genes.binary_search(&(u as u32)) else {
+                assert_eq!(g.nnz, 0, "gene {u}");
+                continue;
+            };
+            let w = &local.read_gene_parallel(&[j]).unwrap()[0];
+            assert_eq!(g.nnz, w.nnz, "gene {u}");
+            assert_eq!(g.indices, w.indices, "gene {u}");
+            assert_eq!(g.data_raw.elem_size(), w.data_raw.elem_size());
+            assert!(g.data_raw.iter().eq(w.data_raw.iter()));
+            assert_eq!(g.data_norm, w.data_norm, "gene {u}");
+        }
+    }
+
     #[test]
     fn test_atlas_genes_match_materialised_gene_file() {
         let (dir, _, atlas) = setup();
-        let genes: Vec<usize> = (0..20).rev().collect();
         for cells in [(0..40).collect::<Vec<usize>>(), vec![35, 2, 24, 11, 0, 39]] {
             let out = dir.path().join(format!("local{}", cells.len()));
-            materialise(&atlas, &cells, &out, None).unwrap();
+            let store_genes = materialise(&atlas, &cells, &out, None).unwrap();
+            // no experiment measured genes 15, 17, 19
+            let mut want_genes: Vec<u32> = (0..13).collect();
+            want_genes.extend([14, 16, 18]);
+            assert_eq!(store_genes, want_genes);
+
             let local = ParallelSparseReader::new(&out.join(GENES_FILE).to_string_lossy()).unwrap();
+            let genes: Vec<usize> = store_genes.iter().rev().map(|&g| g as usize).collect();
+            let local_genes: Vec<usize> = (0..store_genes.len()).rev().collect();
             let keep: IndexSet<u32> = cells.iter().map(|&c| c as u32).collect();
             for layer in [DataLayerReturn::Raw, DataLayerReturn::BothLayers] {
                 let got = atlas
                     .read_genes::<u32>(&genes, Some(&keep), &layer)
                     .unwrap();
                 let want = local
-                    .read_genes_sparse::<u32>(&genes, None, &layer)
+                    .read_genes_sparse::<u32>(&local_genes, None, &layer)
                     .unwrap();
                 assert_eq!(got.shape, want.shape);
                 assert_eq!(got.indptr, want.indptr);
@@ -745,43 +811,28 @@ mod tests {
                 assert_eq!(got.data_2, want.data_2);
             }
         }
-        // no experiment measured genes 15, 17, 19
         let none = atlas
             .read_genes::<u32>(&[15, 17, 19], None, &DataLayerReturn::Raw)
             .unwrap();
         assert_eq!(none.shape, (40, 3));
         assert!(none.indices.is_empty());
 
-        let local = ParallelSparseReader::new(
-            &dir.path()
-                .join("local40")
-                .join(GENES_FILE)
-                .to_string_lossy(),
-        )
-        .unwrap();
-        let got = atlas.read_gene_parallel(&genes).unwrap();
-        let want = local.read_gene_parallel(&genes).unwrap();
-        for (g, w) in got.iter().zip(&want) {
-            assert_eq!(g.original_index, w.original_index);
-            assert_eq!(g.nnz, w.nnz);
-            assert_eq!(g.indices, w.indices);
-            assert_eq!(g.data_raw.elem_size(), w.data_raw.elem_size());
-            assert!(g.data_raw.iter().eq(w.data_raw.iter()));
-            assert_eq!(g.data_norm, w.data_norm);
-        }
+        let out = dir.path().join("local40");
+        let local = ParallelSparseReader::new(&out.join(GENES_FILE).to_string_lossy()).unwrap();
+        let mut store_genes: Vec<u32> = (0..13).collect();
+        store_genes.extend([14, 16, 18]);
+        check_gene_chunks(
+            &atlas,
+            &local,
+            &store_genes,
+            &(0..20).rev().collect::<Vec<_>>(),
+        );
 
         // consecutive blocks take the readahead, a jump drops it, the last
         // block is clipped
         for block in [0..6, 6..12, 2..8, 14..20] {
             let genes: Vec<usize> = block.collect();
-            let got = atlas.read_gene_parallel(&genes).unwrap();
-            let want = local.read_gene_parallel(&genes).unwrap();
-            for (g, w) in got.iter().zip(&want) {
-                assert_eq!(g.original_index, w.original_index);
-                assert_eq!(g.indices, w.indices);
-                assert!(g.data_raw.iter().eq(w.data_raw.iter()));
-                assert_eq!(g.data_norm, w.data_norm);
-            }
+            check_gene_chunks(&atlas, &local, &store_genes, &genes);
         }
     }
 
@@ -790,7 +841,8 @@ mod tests {
         let (dir, srcs, atlas) = setup();
         let cells: Vec<usize> = vec![35, 2, 24, 11, 0, 39];
         let out = dir.path().join("local");
-        materialise(&atlas, &cells, &out, None).unwrap();
+        let store_genes = materialise(&atlas, &cells, &out, None).unwrap();
+        let n_store = store_genes.len();
 
         // a budget of a few nnz forces many phases and must not change the bytes
         let tight = dir.path().join("tight");
@@ -810,20 +862,24 @@ mod tests {
         for (row, &c) in cells.iter().enumerate() {
             let span = got.indptr[row] as usize..got.indptr[row + 1] as usize;
             let (genes, counts) = expected_row(&atlas, &srcs, c);
-            assert_eq!(got.indices[span.clone()], genes[..], "cell {c}");
+            let universe: Vec<u32> = got.indices[span.clone()]
+                .iter()
+                .map(|&j| store_genes[j as usize])
+                .collect();
+            assert_eq!(universe, genes, "cell {c}");
             assert_eq!(got.data[span], counts[..], "cell {c}");
         }
 
         // the gene file is the transpose of the cell file
         let csc_reader =
             ParallelSparseReader::new(&out.join(GENES_FILE).to_string_lossy()).unwrap();
-        let genes: Vec<usize> = (0..20).collect();
+        let genes: Vec<usize> = (0..n_store).collect();
         let csc = csc_reader
             .read_genes_sparse::<u32>(&genes, None, &DataLayerReturn::Raw)
             .unwrap();
-        assert_eq!(csc.shape, (cells.len(), 20));
+        assert_eq!(csc.shape, (cells.len(), n_store));
         assert_eq!(csc.data.len(), got.data.len());
-        for g in 0..20u32 {
+        for g in 0..n_store as u32 {
             let span = csc.indptr[g as usize] as usize..csc.indptr[g as usize + 1] as usize;
             for (k, &cell) in csc.indices[span.clone()].iter().enumerate() {
                 let r = cell as usize;
@@ -832,5 +888,36 @@ mod tests {
                 assert_eq!(got.data[row.start + pos], csc.data[span.start + k]);
             }
         }
+    }
+
+    #[test]
+    fn test_materialise_one_experiment_keeps_its_genes() {
+        let (dir, srcs, atlas) = setup();
+        let cells = [30, 23, 39];
+        let out = dir.path().join("exp1_only");
+        let store_genes = materialise(&atlas, &cells, &out, None).unwrap();
+        assert_eq!(store_genes, (0..20).step_by(2).collect::<Vec<u32>>());
+
+        let reader = ParallelSparseReader::new(&out.join(CELLS_FILE).to_string_lossy()).unwrap();
+        let got = reader
+            .read_cells_sparse::<u32>(&[0, 1, 2], &DataLayerReturn::Raw)
+            .unwrap();
+        assert_eq!(got.shape, (3, 10));
+        for (row, &c) in cells.iter().enumerate() {
+            let span = got.indptr[row] as usize..got.indptr[row + 1] as usize;
+            let (genes, counts) = expected_row(&atlas, &srcs, c);
+            let universe: Vec<u32> = got.indices[span.clone()]
+                .iter()
+                .map(|&j| store_genes[j as usize])
+                .collect();
+            assert_eq!(universe, genes, "cell {c}");
+            assert_eq!(got.data[span], counts[..], "cell {c}");
+        }
+
+        let err = materialise(&atlas, &[3, 40], &dir.path().join("bad"), None);
+        assert!(matches!(
+            err,
+            Err(BxAtlasError::CellOutOfRange { cell: 40, .. })
+        ));
     }
 }

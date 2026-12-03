@@ -6,8 +6,10 @@
 //! stores of `cells_per_shard` cells (the last one may be shorter), so global
 //! cell `i` lives in shard `i / cells_per_shard`. From version 2 a measurement
 //! may also carry a gene-major copy of all its cells in one v5 gene store.
+//! From version 3 the experiment may list `obs.parquet` and each measurement
+//! its `var.parquet`; local gene `j` is row `j` of var, sorted by gene id.
 //!
-//! Version 1 builds refuse version 2 manifests; this build reads both.
+//! Builds refuse manifests newer than they know; this build reads 1 to 3.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,10 +18,17 @@ use crate::errors::BxAtlasError;
 
 /// Manifest schema version this build writes. It reads every version from 1
 /// up to this one.
-pub const MANIFEST_VERSION: u32 = 2;
+pub const MANIFEST_VERSION: u32 = 3;
 
 /// File name of the manifest inside an experiment.
 pub const MANIFEST_FILE: &str = "manifest.json";
+
+/// Cell metadata, relative to the experiment root. Row `i` is cell `i`.
+pub const OBS_FILE: &str = "obs.parquet";
+
+/// Gene metadata, relative to a measurement directory. Row `j` is local gene
+/// `j`.
+pub const VAR_FILE: &str = "var.parquet";
 
 /// Top level of `manifest.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,6 +39,9 @@ pub struct Manifest {
     pub n_cells: usize,
     /// One entry per modality, keyed by name (`rna`, `adt`, ...).
     pub measurements: BTreeMap<String, Measurement>,
+    /// Cell metadata, absent before version 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obs: Option<Table>,
 }
 
 /// One modality of an experiment.
@@ -46,6 +58,20 @@ pub struct Measurement {
     /// The gene-major copy of all cells, absent before version 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genes: Option<GeneStore>,
+    /// Gene metadata, absent before version 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var: Option<Table>,
+}
+
+/// A metadata table (parquet), read whole.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Table {
+    /// Object path relative to the experiment root.
+    pub path: String,
+    /// Size of the object in bytes.
+    pub size: u64,
+    /// xxh3-64 of the whole object, lower-case hex.
+    pub xxh3: String,
 }
 
 /// One v5 cell store holding a contiguous run of cells.
@@ -202,5 +228,20 @@ mod tests {
         });
         let err = Manifest::from_json(&m.to_json().unwrap());
         assert!(matches!(err, Err(BxAtlasError::ManifestInvalid(_))));
+    }
+
+    #[test]
+    fn test_manifest_v3_tables_round_trip() {
+        let mut m = Manifest::from_json(json(3).as_bytes()).unwrap();
+        assert!(m.obs.is_none() && m.measurement("rna").unwrap().var.is_none());
+        let table = |path: &str| Table {
+            path: path.into(),
+            size: 7,
+            xxh3: "0123456789abcdef".into(),
+        };
+        m.obs = Some(table(OBS_FILE));
+        m.measurements.get_mut("rna").unwrap().var = Some(table("ms/rna/var.parquet"));
+        let back = Manifest::from_json(&m.to_json().unwrap()).unwrap();
+        assert_eq!(back, m);
     }
 }

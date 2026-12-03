@@ -640,7 +640,7 @@ mod tests {
             let src = dir.path().join(format!("src{i}.bx"));
             write_source(&src, n_cells, gene_map.len());
             let out: PathBuf = dir.path().join(format!("exp{i}"));
-            ingest_store(&src.to_string_lossy(), &out, 5).unwrap();
+            ingest_store(&src.to_string_lossy(), &out, 5, None).unwrap();
             srcs.push(src.to_string_lossy().into_owned());
             refs.push(ExperimentRef {
                 url: out.to_string_lossy().into_owned(),

@@ -787,7 +787,7 @@ mod tests {
         let src = dir.path().join("src.bx");
         write_source(&src, n_cells, 13);
         let out = dir.path().join("exp");
-        ingest_store(&src.to_string_lossy(), &out, cps).unwrap();
+        ingest_store(&src.to_string_lossy(), &out, cps, None).unwrap();
         (dir, src.to_string_lossy().into_owned(), out)
     }
 

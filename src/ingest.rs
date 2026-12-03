@@ -2,13 +2,16 @@
 //! out (`manifest.json`, `ms/rna/cells/<shard>.bx` and the gene-major
 //! `ms/rna/genes.bx`).
 //!
-//! PoC: one measurement (`rna`), no obs / var, no bucket sort. Shards are
-//! re-encoded from decoded cells rather than copied as compressed chunks.
+//! PoC: one measurement (`rna`), no bucket sort. Shards are re-encoded from
+//! decoded cells rather than copied as compressed chunks. The caller writes
+//! `obs.parquet` and `ms/rna/var.parquet` before ingest; the manifest, written
+//! last, records whichever exist.
 
 use bixverse_sc_data::prelude::*;
 use bixverse_sc_data::store::gene_file::{GENE_FILE_BYTES_PER_NNZ, write_gene_file};
 use bixverse_sc_data::store::v5::v5_tail_start;
 use bixverse_sc_data::store::writer::{CellGeneSparseWriter, write_cell_chunks_parallel};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -16,13 +19,19 @@ use std::path::Path;
 
 use crate::atlas::DEFAULT_GENE_FILE_MEM_BYTES;
 use crate::errors::BxAtlasError;
-use crate::manifest::{GeneStore, MANIFEST_FILE, MANIFEST_VERSION, Manifest, Measurement, Shard};
+use crate::manifest::{
+    GeneStore, MANIFEST_FILE, MANIFEST_VERSION, Manifest, Measurement, OBS_FILE, Shard, Table,
+    VAR_FILE,
+};
 
 /// The only measurement the PoC writes.
 pub const RNA: &str = "rna";
 
 /// Read buffer for hashing a finished shard.
 const HASH_BUF_BYTES: usize = 1 << 20;
+
+/// Cells decoded per batch when reordering genes.
+const PERMUTE_BATCH: usize = 10_000;
 
 /// Split a local v5 cell store into shards of an experiment, and write its
 /// gene-major copy.
@@ -37,6 +46,10 @@ const HASH_BUF_BYTES: usize = 1 << 20;
 /// * `src` - A cell-based v5 store
 /// * `out_dir` - Experiment directory, created if missing
 /// * `cells_per_shard` - Cells per shard; the last shard may hold fewer
+/// * `gene_order` - Source gene of every experiment gene, a permutation of
+///   the source genes, or `None` to keep the source order. A permutation costs
+///   one more decode and encode of every cell, through a temporary store in
+///   `out_dir`.
 ///
 /// ### Returns
 ///
@@ -45,6 +58,7 @@ pub fn ingest_store(
     src: &str,
     out_dir: &Path,
     cells_per_shard: usize,
+    gene_order: Option<&[usize]>,
 ) -> Result<Manifest, BxAtlasError> {
     if cells_per_shard == 0 {
         return Err(BxAtlasError::InvalidArgument(
@@ -60,6 +74,14 @@ pub fn ingest_store(
     }
     let target_size = reader.target_size().unwrap_or(0.0);
     fs::create_dir_all(out_dir.join("ms").join(RNA).join("cells"))?;
+
+    if let Some(order) = gene_order {
+        let tmp = out_dir.join(".permuted.bx");
+        permute_genes(&reader, &tmp, order, target_size)?;
+        let manifest = ingest_store(&tmp.to_string_lossy(), out_dir, cells_per_shard, None);
+        fs::remove_file(&tmp)?;
+        return manifest;
+    }
 
     let mut shards = Vec::new();
     for (i, start) in (0..dims.total_cells).step_by(cells_per_shard).enumerate() {
@@ -114,11 +136,98 @@ pub fn ingest_store(
                 target_size,
                 shards,
                 genes: Some(genes),
+                var: table(out_dir, &format!("ms/{RNA}/{VAR_FILE}"))?,
             },
         )]),
+        obs: table(out_dir, OBS_FILE)?,
     };
     fs::write(out_dir.join(MANIFEST_FILE), manifest.to_json()?)?;
     Ok(manifest)
+}
+
+/// Write a store with its genes reordered.
+///
+/// ### Params
+///
+/// * `reader` - The source store
+/// * `dst` - Store to write
+/// * `order` - Source gene of every output gene
+/// * `target_size` - Log-CPM target of the source
+///
+/// ### Returns
+///
+/// `Ok(())`, or [`BxAtlasError::InvalidArgument`] when `order` is not a
+/// permutation of the source genes.
+fn permute_genes(
+    reader: &ParallelSparseReader,
+    dst: &Path,
+    order: &[usize],
+    target_size: f32,
+) -> Result<(), BxAtlasError> {
+    let dims = reader.dims();
+    let not_perm = || {
+        BxAtlasError::InvalidArgument(format!(
+            "gene order is not a permutation of {} genes",
+            dims.total_genes
+        ))
+    };
+    if order.len() != dims.total_genes {
+        return Err(not_perm());
+    }
+    let mut new_of_old = vec![u32::MAX; dims.total_genes];
+    for (new, &old) in order.iter().enumerate() {
+        if old >= dims.total_genes || new_of_old[old] != u32::MAX {
+            return Err(not_perm());
+        }
+        new_of_old[old] = new as u32;
+    }
+
+    let mut writer =
+        CellGeneSparseWriter::new(dst, true, dims.total_cells, dims.total_genes, target_size)?;
+    for start in (0..dims.total_cells).step_by(PERMUTE_BATCH) {
+        let idx: Vec<usize> = (start..(start + PERMUTE_BATCH).min(dims.total_cells)).collect();
+        let chunks: Vec<CsrCellChunk> = reader
+            .read_cells_parallel(&idx)?
+            .into_par_iter()
+            .zip(&idx)
+            .map(|(cell, &c)| {
+                let mut row: Vec<(u32, u32)> = cell
+                    .indices
+                    .iter()
+                    .map(|&g| new_of_old[g as usize])
+                    .zip(cell.data_raw.iter())
+                    .collect();
+                row.sort_unstable_by_key(|&(g, _)| g);
+                let (genes, counts): (Vec<u32>, Vec<u32>) = row.into_iter().unzip();
+                CsrCellChunk::from_data(&counts, &genes, c, target_size, true)
+            })
+            .collect();
+        write_cell_chunks_parallel(&chunks, &mut writer)?;
+    }
+    writer.finalise()?;
+    Ok(())
+}
+
+/// The manifest entry of a metadata table, if the caller wrote one.
+///
+/// ### Params
+///
+/// * `out_dir` - Experiment directory
+/// * `rel` - Path of the table relative to it
+///
+/// ### Returns
+///
+/// The entry, or `None` when the file does not exist.
+fn table(out_dir: &Path, rel: &str) -> Result<Option<Table>, BxAtlasError> {
+    let path = out_dir.join(rel);
+    if !path.exists() {
+        return Ok(None);
+    }
+    Ok(Some(Table {
+        path: rel.to_string(),
+        size: fs::metadata(&path)?.len(),
+        xxh3: format!("{:016x}", file_xxh3(&path)?),
+    }))
 }
 
 /// xxh3-64 of a whole file, streamed.
@@ -156,6 +265,7 @@ fn file_xxh3(path: &Path) -> Result<u64, BxAtlasError> {
 /// * `out_dir` - Experiment directory, created if missing
 /// * `cells_per_shard` - Cells per shard
 /// * `raw_slot` - Where the raw counts live
+/// * `gene_order` - See [`ingest_store`]
 ///
 /// ### Returns
 ///
@@ -166,6 +276,7 @@ pub fn ingest_h5ad(
     out_dir: &Path,
     cells_per_shard: usize,
     raw_slot: bixverse_sc_data::h5::h5ad::RawDataSlot,
+    gene_order: Option<&[usize]>,
 ) -> Result<Manifest, BxAtlasError> {
     use bixverse_sc_data::h5::h5ad::{
         H5ADFormat, parse_h5_csc_quality, parse_h5_csr_quality, write_h5_csc_to_csr_streaming,
@@ -199,7 +310,7 @@ pub fn ingest_h5ad(
             )));
         }
     }
-    let manifest = ingest_store(&tmp.to_string_lossy(), out_dir, cells_per_shard);
+    let manifest = ingest_store(&tmp.to_string_lossy(), out_dir, cells_per_shard, gene_order);
     fs::remove_file(&tmp)?;
     manifest
 }
@@ -242,7 +353,7 @@ pub(crate) mod tests {
         let src = dir.path().join("src.bx");
         write_source(&src, 25, 9);
         let out = dir.path().join("exp");
-        let m = ingest_store(&src.to_string_lossy(), &out, 10).unwrap();
+        let m = ingest_store(&src.to_string_lossy(), &out, 10, None).unwrap();
 
         let ms = m.measurement(RNA).unwrap();
         let sizes: Vec<usize> = ms.shards.iter().map(|s| s.n_cells).collect();
@@ -287,7 +398,76 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src.bx");
         write_source(&src, 3, 4);
-        let err = ingest_store(&src.to_string_lossy(), &dir.path().join("exp"), 0);
+        let err = ingest_store(&src.to_string_lossy(), &dir.path().join("exp"), 0, None);
         assert!(matches!(err, Err(BxAtlasError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn test_ingest_store_gene_order_and_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bx");
+        write_source(&src, 25, 9);
+        let out = dir.path().join("exp");
+        fs::create_dir_all(out.join("ms").join(RNA)).unwrap();
+        fs::write(out.join(OBS_FILE), b"obs").unwrap();
+        fs::write(out.join(format!("ms/{RNA}/{VAR_FILE}")), b"var").unwrap();
+        let order = [4, 0, 8, 2, 7, 1, 3, 6, 5];
+        let m = ingest_store(&src.to_string_lossy(), &out, 10, Some(&order)).unwrap();
+        assert!(!out.join(".permuted.bx").exists());
+
+        let obs = m.obs.as_ref().unwrap();
+        assert_eq!((obs.path.as_str(), obs.size), (OBS_FILE, 3));
+        let obs_hash = file_xxh3(&out.join(OBS_FILE)).unwrap();
+        assert_eq!(obs.xxh3, format!("{obs_hash:016x}"));
+        assert_eq!(m.measurement(RNA).unwrap().var.as_ref().unwrap().size, 3);
+
+        // experiment gene j is source gene order[j], in the shards and in the
+        // gene store
+        let all: Vec<usize> = (0..25).collect();
+        let want = ParallelSparseReader::new(&src.to_string_lossy())
+            .unwrap()
+            .read_cells_sparse::<u32>(&all, &DataLayerReturn::Raw)
+            .unwrap();
+        let exp = crate::remote::Experiment::open(&out.to_string_lossy()).unwrap();
+        let got = exp.read_cells::<u32>(&all, &DataLayerReturn::Raw).unwrap();
+        let genes_bx = out.join(format!("ms/{RNA}/genes.bx"));
+        let csc = ParallelSparseReader::new(&genes_bx.to_string_lossy())
+            .unwrap()
+            .read_genes_sparse::<u32>(&(0..9).collect::<Vec<_>>(), None, &DataLayerReturn::Raw)
+            .unwrap();
+        for c in 0..25 {
+            let span = want.indptr[c] as usize..want.indptr[c + 1] as usize;
+            let src_row: Vec<(usize, u32)> = want.indices[span.clone()]
+                .iter()
+                .map(|&g| g as usize)
+                .zip(want.data[span].iter().copied())
+                .collect();
+            let span = got.indptr[c] as usize..got.indptr[c + 1] as usize;
+            let mut row: Vec<(usize, u32)> = got.indices[span.clone()]
+                .iter()
+                .map(|&g| order[g as usize])
+                .zip(got.data[span].iter().copied())
+                .collect();
+            row.sort_unstable();
+            assert_eq!(row, src_row, "cell {c}");
+        }
+        for j in 0..9 {
+            let span = csc.indptr[j] as usize..csc.indptr[j + 1] as usize;
+            for k in span {
+                let c = csc.indices[k] as usize;
+                let row = got.indptr[c] as usize..got.indptr[c + 1] as usize;
+                let pos = got.indices[row.clone()].binary_search(&(j as u32)).unwrap();
+                assert_eq!(got.data[row.start + pos], csc.data[k]);
+            }
+        }
+        assert_eq!(csc.data.len(), got.data.len());
+
+        let bad = ingest_store(
+            &src.to_string_lossy(),
+            &dir.path().join("bad"),
+            10,
+            Some(&[0, 0, 1, 2, 3, 4, 5, 6, 7]),
+        );
+        assert!(matches!(bad, Err(BxAtlasError::InvalidArgument(_))));
     }
 }

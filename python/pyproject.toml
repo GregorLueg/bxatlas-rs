@@ -47,9 +47,6 @@ dev = [
     "ty>=0.0.1",
 ]
 
-[[tool.uv.index]]
-url = "https://gitlab.com/api/v4/groups/54410195/-/packages/pypi/simple"
-
 [tool.maturin]
 manifest-path = "Cargo.toml"
 module-name = "bxatlas._bxatlas"

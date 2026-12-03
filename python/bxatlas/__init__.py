@@ -100,18 +100,17 @@ class Atlas:
                 a `var.parquet` (manifest version 3).
 
         Raises:
-            ValueError: If an experiment has no gene table, or the experiments
-                differ in their log-CPM target size.
+            ValueError: If an experiment has no obs or var table, or the
+                experiments differ in their log-CPM target size.
+            RuntimeError: If a table does not match its manifest entry.
         """
         self._urls = [str(u).rstrip("/") for u in experiments]
-        manifests = [json.loads(_Experiment(u).manifest_json()) for u in self._urls]
-        vars_ = []
+        self._exps = [_Experiment(u) for u in self._urls]
+        manifests = [json.loads(e.manifest_json()) for e in self._exps]
         for url, m in zip(self._urls, manifests, strict=True):
-            if m.get("obs") is None or m["measurements"]["rna"].get("var") is None:
-                raise ValueError(f"{url}: no obs or var table, re-ingest it")
-            vars_.append(
-                pl.read_parquet(f"{url}/{m['measurements']['rna']['var']['path']}")
-            )
+            if m.get("obs") is None:
+                raise ValueError(f"{url}: no obs table, re-ingest it")
+        vars_ = [pl.read_parquet(e.read_table("var")) for e in self._exps]
         targets = {m["measurements"]["rna"]["target_size"] for m in manifests}
         if len(targets) > 1:
             raise ValueError(f"experiments differ in target size: {sorted(targets)}")
@@ -122,10 +121,6 @@ class Atlas:
             .unique("gene_id", keep="first", maintain_order=True)
             .sort("gene_id")
         )
-        self._obs_paths = [
-            f"{u}/{m['obs']['path']}"
-            for u, m in zip(self._urls, manifests, strict=True)
-        ]
         self._gene_maps = [
             self._genes["gene_id"]
             .search_sorted(v["gene_id"])
@@ -254,7 +249,7 @@ def materialise(
         pos = np.flatnonzero(exp == e)
         url = atlas._urls[e]
         obs.append(
-            pl.read_parquet(atlas._obs_paths[e])[local[pos]].with_columns(
+            pl.read_parquet(atlas._exps[e].read_table("obs"))[local[pos]].with_columns(
                 pl.lit(url).alias("experiment"),
                 pl.Series("local_row", local[pos], dtype=pl.UInt32),
                 pl.Series("_pos", pos),

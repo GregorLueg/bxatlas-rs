@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::errors::BxAtlasError;
 use crate::ingest::RNA;
-use crate::manifest::{MANIFEST_FILE, Manifest};
+use crate::manifest::{MANIFEST_FILE, Manifest, Table};
 
 /// Shards fetched at the same time, each with up to [`GET_CONCURRENCY`] GETs
 /// of its own. Not tuned.
@@ -136,6 +136,28 @@ impl Experiment {
     /// The manifest as fetched at open.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Fetch a metadata table whole, checked against its manifest entry.
+    ///
+    /// ### Params
+    ///
+    /// * `table` - The entry, e.g. `manifest().obs`
+    ///
+    /// ### Returns
+    ///
+    /// The bytes, or [`BxAtlasError::ObjectMismatch`] when size or xxh3
+    /// differ from the entry.
+    pub fn read_table(&self, table: &Table) -> Result<Bytes, BxAtlasError> {
+        let path = object_path(&self.root, &table.path)?;
+        let bytes = self
+            .rt
+            .block_on(async { self.store.get(&path).await?.bytes().await })?;
+        let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
+        if bytes.len() as u64 != table.size || hash != table.xxh3 {
+            return Err(BxAtlasError::ObjectMismatch(table.path.clone()));
+        }
+        Ok(bytes)
     }
 
     /// Read cells into one CSR matrix.
@@ -769,6 +791,7 @@ mod tests {
     use super::*;
     use crate::ingest::ingest_store;
     use crate::ingest::tests::write_source;
+    use crate::manifest::OBS_FILE;
     use std::fs;
     use std::path::Path;
 
@@ -885,6 +908,26 @@ mod tests {
         assert!(e.read_cells::<u32>(&[0], &DataLayerReturn::Raw).is_ok());
         let err = e.read_cells::<u32>(&[7], &DataLayerReturn::Raw);
         assert!(matches!(err, Err(BxAtlasError::ObjectStore(_))));
+    }
+
+    #[test]
+    fn test_remote_read_table_checks_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bx");
+        write_source(&src, 4, 3);
+        let out = dir.path().join("exp");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join(OBS_FILE), b"parquet bytes").unwrap();
+        ingest_store(&src.to_string_lossy(), &out, 2, None).unwrap();
+
+        let e = Experiment::open(&out.to_string_lossy()).unwrap();
+        let obs = e.manifest().obs.clone().unwrap();
+        assert_eq!(&e.read_table(&obs).unwrap()[..], b"parquet bytes");
+
+        // same size, one byte flipped
+        fs::write(out.join(OBS_FILE), b"parquet bytez").unwrap();
+        let err = e.read_table(&obs);
+        assert!(matches!(err, Err(BxAtlasError::ObjectMismatch(p)) if p == OBS_FILE));
     }
 
     #[test]

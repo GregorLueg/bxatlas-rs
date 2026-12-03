@@ -35,6 +35,10 @@ pub enum BxAtlasError {
         n_cells: usize,
     },
 
+    /// An object whose size or xxh3 differs from its manifest entry.
+    #[error("Object {0} does not match its manifest entry")]
+    ObjectMismatch(String),
+
     /// An argument that is invalid before any I/O happens.
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),

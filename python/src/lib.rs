@@ -10,6 +10,7 @@ use indexmap::IndexSet;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::path::PathBuf;
 
 /// Raise a bxatlas error in Python.
@@ -106,6 +107,28 @@ impl Experiment {
     fn manifest_json(&self) -> PyResult<String> {
         let bytes = self.inner.manifest().to_json().map_err(to_py)?;
         Ok(String::from_utf8(bytes).expect("serde_json writes UTF-8"))
+    }
+
+    /// Fetch a metadata table, checked against its size and xxh3.
+    ///
+    /// ### Params
+    ///
+    /// * `name` - `"obs"` or `"var"` (of the `rna` measurement)
+    ///
+    /// ### Returns
+    ///
+    /// The parquet bytes, `ValueError` when the manifest lists no such table,
+    /// `RuntimeError` when the object does not match its entry.
+    fn read_table<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let m = self.inner.manifest();
+        let table = match name {
+            "obs" => m.obs.as_ref(),
+            "var" => m.measurement(RNA).map_err(to_py)?.var.as_ref(),
+            _ => return Err(PyValueError::new_err(format!("unknown table '{name}'"))),
+        }
+        .ok_or_else(|| PyValueError::new_err(format!("no {name} table, re-ingest it")))?;
+        let bytes = py.detach(|| self.inner.read_table(table)).map_err(to_py)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Read raw counts of cells as CSR parts.

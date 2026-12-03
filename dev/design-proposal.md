@@ -63,8 +63,9 @@ h5ad obs in cell order (index as `cell_id`, categoricals as strings) and
 `var.parquet` as `gene_id` (unversioned Ensembl id, ascending, unique),
 `var_index` (the h5ad var name) and the other var columns. Counts are
 reordered to match, so local gene `j` is var row `j`. No harmonised columns,
-bucket or Ensembl release yet. Parquet hashes are recorded but not checked
-on read.
+bucket or Ensembl release yet. Readers fetch each table whole through the
+experiment's object store (`Experiment::read_table`) and check size and xxh3
+before polars parses it.
 
 The manifest is the only thing a reader must fetch to know what exists. No
 bucket listing, ever: listing is slow and eventually consistent on some

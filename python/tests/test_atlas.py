@@ -160,3 +160,14 @@ def test_atlas_needs_tables(tmp_path: Path) -> None:
     (tmp_path / "exp" / "manifest.json").write_text(json.dumps(m))
     with pytest.raises(ValueError, match="re-ingest"):
         bxatlas.Atlas([tmp_path / "exp"])
+
+
+def test_atlas_rejects_tampered_table(tmp_path: Path) -> None:
+    _write(tmp_path / "a.h5ad", GENES_A, 5, 1)
+    bxatlas.ingest_h5ad(tmp_path / "a.h5ad", tmp_path / "exp", cells_per_shard=10)
+    var = tmp_path / "exp" / "ms" / "rna" / "var.parquet"
+    raw = bytearray(var.read_bytes())
+    raw[len(raw) // 2] ^= 0xFF
+    var.write_bytes(bytes(raw))
+    with pytest.raises(RuntimeError, match="does not match its manifest"):
+        bxatlas.Atlas([tmp_path / "exp"])

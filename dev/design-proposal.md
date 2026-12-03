@@ -236,11 +236,11 @@ peak memory. Every table states machine, region, dataset and versions.
 4. Library size over native genes or over the analysis universe.
 5. Ontology IDs mandatory at ingest, or allowed missing.
 6. Feather or parquet for the materialised local obs.
-7. Cell sort key at ingest: harmonised cell type then sample, with PCA plus
-   k-means only where unannotated? Upper bound on the gain at 972k cells:
-   contiguous 1 % reads in 0.07 s against 1.52 s random. A real cell type
-   query is several runs per experiment, not one. Sorting makes ingest two
-   passes.
+7. Decided 2026-12-03: cell sort key at ingest is user provided (e.g. cell
+   type then sample); without one, PCA on a subset, project the rest, k-means,
+   sort by cluster. Ingest becomes two passes, accepted. Upper bound on the
+   gain at 972k cells: contiguous 1 % reads in 0.07 s against 1.52 s random;
+   a real cell type query is several runs per experiment, not one.
 8. Small experiments make tiny shards and request-bound reads. Unmeasured.
 9. Does DuckLake register existing parquet files without rewriting them?
    Check its docs before relying on it for `cells`.

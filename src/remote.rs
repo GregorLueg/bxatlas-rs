@@ -142,7 +142,20 @@ impl Experiment {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(gather_rows(cells, cps, &groups, &parts, ms.n_genes))
+        let rows: Vec<(usize, usize)> = cells
+            .iter()
+            .map(|&c| {
+                let g = groups
+                    .binary_search_by_key(&(c / cps), |(s, _)| *s)
+                    .expect("every requested shard has a group");
+                let row = groups[g]
+                    .1
+                    .binary_search(&(c % cps))
+                    .expect("every requested cell has a row");
+                (g, row)
+            })
+            .collect();
+        Ok(gather_rows(&rows, &parts, ms.n_genes))
     }
 
     /// Fetch and parse the header and tail of every listed shard not yet
@@ -228,23 +241,19 @@ impl Experiment {
     }
 }
 
-/// Copy decoded shard parts into one CSR matrix in the requested row order.
+/// Copy rows of decoded parts into one CSR matrix.
 ///
 /// ### Params
 ///
-/// * `cells` - Global cell indices, in output order
-/// * `cps` - Cells per shard
-/// * `groups` - `(shard, sorted local cells)` that `parts` were decoded from
-/// * `parts` - One CSR per group, rows in the order of its local cells
+/// * `rows` - `(part, row within part)` for every output row, in output order
+/// * `parts` - Decoded CSR parts
 /// * `n_genes` - Columns
 ///
 /// ### Returns
 ///
 /// The CSR.
-fn gather_rows<T>(
-    cells: &[usize],
-    cps: usize,
-    groups: &[(usize, Vec<usize>)],
+pub(crate) fn gather_rows<T>(
+    rows: &[(usize, usize)],
     parts: &[CompressedSparseData2<T, f32>],
     n_genes: usize,
 ) -> CompressedSparseData2<T, f32>
@@ -255,17 +264,10 @@ where
     let mut data = Vec::new();
     let mut data_2 = has_norm.then(Vec::new);
     let mut indices = Vec::new();
-    let mut indptr = Vec::with_capacity(cells.len() + 1);
+    let mut indptr = Vec::with_capacity(rows.len() + 1);
     indptr.push(0u32);
-    for &c in cells {
-        let g = groups
-            .binary_search_by_key(&(c / cps), |(s, _)| *s)
-            .expect("every requested shard has a group");
-        let row = groups[g]
-            .1
-            .binary_search(&(c % cps))
-            .expect("every requested cell has a row");
-        let p = &parts[g];
+    for &(part, row) in rows {
+        let p = &parts[part];
         let span = p.indptr[row] as usize..p.indptr[row + 1] as usize;
         if !p.data.is_empty() {
             data.extend_from_slice(&p.data[span.clone()]);
@@ -282,7 +284,7 @@ where
         indptr,
         cs_type: CompressedSparseFormat::Csr,
         data_2,
-        shape: (cells.len(), n_genes),
+        shape: (rows.len(), n_genes),
     }
 }
 

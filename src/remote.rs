@@ -3,8 +3,10 @@
 //!
 //! Opening fetches `manifest.json` and nothing else. The first read that
 //! touches a shard fetches its header and tail (two ranged GETs) and keeps the
-//! chunk offsets. A read then fetches the chunks it needs, coalesced by
-//! `object_store`, and decodes them with the bixverse codec. The API is
+//! chunk offsets. A read then fetches the chunks it needs, coalesced the way
+//! `object_store` does by default (ranges less than 1 MiB apart become one
+//! request, gap included), and decodes them with the bixverse codec. Every
+//! request and the bytes it returned are counted, see [`IoStats`]. The API is
 //! synchronous; a private tokio runtime drives the requests.
 
 use bixverse_sc_data::prelude::*;
@@ -16,7 +18,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use indexmap::IndexSet;
 use num_traits::FromPrimitive;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{OBJECT_STORE_COALESCE_DEFAULT, ObjectStore, ObjectStoreExt, coalesce_ranges};
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::errors::BxAtlasError;
@@ -26,6 +30,15 @@ use crate::manifest::{MANIFEST_FILE, Manifest};
 /// Shards fetched at the same time. Each shard request is itself split into
 /// up to ten parallel range requests by `object_store`. Not tuned.
 const SHARD_CONCURRENCY: usize = 16;
+
+/// Requests made and bytes received by one [`Experiment`] since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoStats {
+    /// Successful GET requests, the manifest included.
+    pub requests: u64,
+    /// Body bytes those requests returned, coalescing gaps included.
+    pub bytes: u64,
+}
 
 /// An experiment opened for reading.
 pub struct Experiment {
@@ -39,6 +52,10 @@ pub struct Experiment {
     shards: Vec<OnceLock<CellChunkIndex>>,
     /// Drives the requests behind the synchronous API.
     rt: tokio::runtime::Runtime,
+    /// Successful GET requests so far.
+    requests: AtomicU64,
+    /// Body bytes received so far.
+    bytes: AtomicU64,
 }
 
 impl Experiment {
@@ -68,7 +85,21 @@ impl Experiment {
             manifest,
             shards: (0..n_shards).map(|_| OnceLock::new()).collect(),
             rt,
+            requests: AtomicU64::new(1),
+            bytes: AtomicU64::new(bytes.len() as u64),
         })
+    }
+
+    /// Requests and bytes so far.
+    ///
+    /// ### Returns
+    ///
+    /// The counts since [`Self::open`], the manifest fetch included.
+    pub fn io_stats(&self) -> IoStats {
+        IoStats {
+            requests: self.requests.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
     }
 
     /// The manifest.
@@ -185,8 +216,8 @@ impl Experiment {
         let shard = &self.manifest.measurement(RNA)?.shards[s];
         let path = object_path(&self.root, &shard.path)?;
         let (head, tail) = futures::try_join!(
-            self.store.get_range(&path, 0..V5_HEADER_LEN as u64),
-            self.store.get_range(&path, shard.tail_start..shard.size),
+            self.counted_get_range(&path, 0..V5_HEADER_LEN as u64),
+            self.counted_get_range(&path, shard.tail_start..shard.size),
         )?;
         Ok((
             s,
@@ -211,7 +242,33 @@ impl Experiment {
             .map(|&c| index.chunk_range(c))
             .collect::<Result<Vec<_>, _>>()?;
         let path = object_path(&self.root, &self.manifest.measurement(RNA)?.shards[s].path)?;
-        Ok(self.store.get_ranges(&path, &ranges).await?)
+        Ok(coalesce_ranges(
+            &ranges,
+            |r| self.counted_get_range(&path, r),
+            OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await?)
+    }
+
+    /// Fetch one byte range and count it in [`Self::io_stats`].
+    ///
+    /// ### Params
+    ///
+    /// * `path` - Object
+    /// * `range` - Byte range
+    ///
+    /// ### Returns
+    ///
+    /// The bytes.
+    async fn counted_get_range(
+        &self,
+        path: &ObjectPath,
+        range: Range<u64>,
+    ) -> object_store::Result<Bytes> {
+        let b = self.store.get_range(path, range).await?;
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+        Ok(b)
     }
 
     /// The chunk index of a loaded shard.
@@ -531,6 +588,33 @@ mod tests {
             e.read_gene_parallel(&[0]),
             Err(ScDataErrors::ReaderModeMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn test_remote_io_stats_count_every_request() {
+        let (_d, _, exp) = setup(12, 5);
+        let manifest_len = fs::metadata(exp.join(MANIFEST_FILE)).unwrap().len();
+        let e = Experiment::open(&exp.to_string_lossy()).unwrap();
+        assert_eq!(
+            e.io_stats(),
+            IoStats {
+                requests: 1,
+                bytes: manifest_len
+            }
+        );
+        e.read_cells::<u32>(&[0], &DataLayerReturn::Raw).unwrap();
+        let shard = &e.manifest().measurement(RNA).unwrap().shards[0];
+        let chunk = e.index(0).chunk_range(0).unwrap();
+        assert_eq!(
+            e.io_stats(),
+            IoStats {
+                requests: 4,
+                bytes: manifest_len
+                    + V5_HEADER_LEN as u64
+                    + (shard.size - shard.tail_start)
+                    + (chunk.end - chunk.start)
+            }
+        );
     }
 
     #[test]

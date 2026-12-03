@@ -34,18 +34,27 @@ RSS_PER_MB = 2**20 if sys.platform == "darwin" else 2**10
 
 @beartype
 def _context() -> tiledbsoma.SOMATileDBContext:
-    """TileDB S3 config from the `AWS_*` environment."""
-    scheme, _, host = os.environ["AWS_ENDPOINT"].partition("://")
-    return tiledbsoma.SOMATileDBContext(
-        tiledb_config={
+    """TileDB S3 config from the `AWS_*` environment.
+
+    `AWS_ENDPOINT` is set for MinIO only, which also needs path-style
+    addressing; without it TileDB talks to AWS S3. Without key variables
+    (an EC2 instance role) TileDB falls back to its default credential chain.
+    """
+    cfg = {"vfs.s3.region": os.environ["AWS_REGION"]}
+    if key := os.environ.get("AWS_ACCESS_KEY_ID"):
+        cfg |= {
+            "vfs.s3.aws_access_key_id": key,
+            "vfs.s3.aws_secret_access_key": os.environ["AWS_SECRET_ACCESS_KEY"],
+            "vfs.s3.aws_session_token": os.environ.get("AWS_SESSION_TOKEN", ""),
+        }
+    if endpoint := os.environ.get("AWS_ENDPOINT"):
+        scheme, _, host = endpoint.partition("://")
+        cfg |= {
             "vfs.s3.endpoint_override": host,
             "vfs.s3.scheme": scheme,
-            "vfs.s3.region": os.environ["AWS_REGION"],
-            "vfs.s3.aws_access_key_id": os.environ["AWS_ACCESS_KEY_ID"],
-            "vfs.s3.aws_secret_access_key": os.environ["AWS_SECRET_ACCESS_KEY"],
             "vfs.s3.use_virtual_addressing": "false",
         }
-    )
+    return tiledbsoma.SOMATileDBContext(tiledb_config=cfg)
 
 
 @beartype

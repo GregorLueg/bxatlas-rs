@@ -21,6 +21,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -53,17 +54,22 @@ def _traced(cmd: list[str], url: str, cells: Path, endpoint: str) -> dict:
     Returns the reader's JSON plus the S3 calls it made and the bytes the
     server sent for them.
     """
-    trace = subprocess.Popen(
-        ["mc", "admin", "trace", "--json", "bench"],
-        env={**os.environ, **MC_ENV},
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(TRACE_SETTLE_S)
-    r = _read(cmd, url, cells, endpoint)
-    time.sleep(TRACE_SETTLE_S)
-    trace.terminate()
-    calls = [json.loads(line) for line in trace.communicate()[0].splitlines()]
+    # To a file, not a pipe: a pipe nobody drains during the run fills at
+    # 64 KiB (~170 calls), mc blocks and MinIO drops the rest of the trace.
+    with tempfile.TemporaryFile("w+") as log:
+        trace = subprocess.Popen(
+            ["mc", "admin", "trace", "--json", "bench"],
+            env={**os.environ, **MC_ENV},
+            stdout=log,
+            text=True,
+        )
+        time.sleep(TRACE_SETTLE_S)
+        r = _read(cmd, url, cells, endpoint)
+        time.sleep(TRACE_SETTLE_S)
+        trace.terminate()
+        trace.wait()
+        log.seek(0)
+        calls = [json.loads(line) for line in log]
     calls = [c for c in calls if c.get("type") == "S3"]
     return r | {
         "requests": len(calls),

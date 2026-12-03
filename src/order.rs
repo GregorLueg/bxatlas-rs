@@ -29,6 +29,11 @@ const N_PCS: usize = 30;
 /// Principal components when the matrix has rank below [`N_PCS`].
 const N_PCS_FALLBACK: usize = 10;
 
+/// Default k-means centroids. Small k keeps the source order within each
+/// cluster in long runs, so a sample-ordered source stays nearly sample-local
+/// while cell types still gather (dejong 300k: `benchmarks/layout.py`).
+const N_CLUSTERS: usize = 32;
+
 /// Loess span of the VST trend, the bixverse default.
 const LOESS_SPAN: f32 = 0.3;
 
@@ -40,7 +45,8 @@ const PROJECT_BATCH: usize = 10_000;
 /// ### Params
 ///
 /// * `src` - A cell-based v5 store
-/// * `n_clusters` - k-means centroids, `None` for `ceil(sqrt(n_cells))`
+/// * `n_clusters` - k-means centroids, `None` for [`N_CLUSTERS`] (at most
+///   `n_cells`)
 /// * `seed` - Seed for the PCA and k-means
 ///
 /// ### Returns
@@ -60,7 +66,7 @@ pub fn auto_cell_order(
             "{src} is not a non-empty cell-based store"
         )));
     }
-    let k = n_clusters.unwrap_or((n as f64).sqrt().ceil() as usize);
+    let k = n_clusters.unwrap_or(N_CLUSTERS.min(n));
     if k == 0 || k > n {
         return Err(BxAtlasError::InvalidArgument(format!(
             "n_clusters must be in 1..={n}"

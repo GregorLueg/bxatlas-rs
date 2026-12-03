@@ -343,8 +343,8 @@ def ingest_h5ad(
             integer array gives the h5ad row of every stored cell. `"auto"`
             clusters the cells by expression (HVG, PCA, k-means) and stores
             similar clusters next to each other.
-        n_clusters: k-means centroids for `"auto"`, `None` for
-            `ceil(sqrt(n_cells))`.
+        n_clusters: k-means centroids for `"auto"`, `None` for 32
+            (at most the number of cells).
         seed: Seed for `"auto"`.
 
     Returns:

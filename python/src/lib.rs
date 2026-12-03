@@ -321,7 +321,7 @@ fn h5ad_to_store(py: Python<'_>, h5ad: PathBuf, dst: PathBuf, raw_slot: &str) ->
 /// ### Params
 ///
 /// * `src` - The store
-/// * `n_clusters` - k-means centroids, `None` for `ceil(sqrt(n_cells))`
+/// * `n_clusters` - k-means centroids, `None` for 32 (at most `n_cells`)
 /// * `seed` - Seed for the PCA and k-means
 ///
 /// ### Returns

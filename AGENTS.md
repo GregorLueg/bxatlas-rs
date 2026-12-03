@@ -35,9 +35,10 @@ not yet):
   chunk codec, the local `SingleCells` store and the h5ad obs / var reader.
   Codec bugs get fixed there, not patched over here. Both `Cargo.toml`s ask
   for 0.13.1, which carries `CellChunkIndex::decode_gene_chunks` and is not
-  on crates.io yet. Until it is, an untracked `.cargo/config.toml` patches
-  `bixverse-sc-data` and `bixverse-sparse` to a local bixverse-rs checkout
-  on branch `feat-gene-chunk-index`, and the lockfiles record that path.
+  on crates.io yet. Until it is, a `[patch.crates-io]` in both `Cargo.toml`s
+  points `bixverse-sc-data` and `bixverse-sparse` at the bixverse-rs GitHub
+  branch `feat-gene-chunk-index`. Further upstream changes go on that branch,
+  one release for all of them.
 
 The on-disk layout of an experiment, still open for discussion. Shape A
 (built) shards the cell-major counts into plain v5 stores. Genes are sorted

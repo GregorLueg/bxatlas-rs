@@ -39,3 +39,8 @@ codegen-units = 4
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# Until bixverse-sc-data 0.13.1 is on crates.io.
+[patch.crates-io]
+bixverse-sc-data = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }
+bixverse-sparse = { git = "https://github.com/GregorLueg/bixverse-rs", branch = "feat-gene-chunk-index" }

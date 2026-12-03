@@ -1,16 +1,21 @@
 """Run the read workloads for every contender against the bucket.
 
 Each timed run is a fresh process (cold client: no cached manifest, indptr or
-connections). Requests and bytes sent come from the server: `mc admin trace`
-runs around each read and logs every S3 call, so every client is counted the
-same way. (MinIO's Prometheus counters lag by more than a minute, too slow to
-diff per run.) The server's page cache stays warm; say so when reporting.
+connections). Before timing, every contender's read of the 1 % subset is
+checked against the h5ad.
 
-Before timing, every contender's read of the 1 % subset is checked against
-the h5ad.
+Two targets. With `--endpoint` the readers go to local MinIO (or a toxiproxy
+port in front of it, to add latency) with the bench credentials, and
+requests and bytes sent come from the server: `mc admin trace` runs around
+each read and logs every S3 call, so every client is counted the same way.
+(MinIO's Prometheus counters lag by more than a minute, too slow to diff per
+run.) The server's page cache stays warm; say so when reporting.
 
-`--endpoint` points the readers somewhere else, e.g. a toxiproxy port in
-front of MinIO to add latency; trace still counts at the server.
+Without `--endpoint` the readers go to AWS S3 with the caller's `AWS_*`
+environment (`AWS_REGION` and credentials, e.g. from
+`aws configure export-credentials --format env`). AWS has no trace, so
+server-side requests and bytes are not reported. The bxatlas reader also
+reports its own count (`client_requests`, `client_mb`) on either target.
 
 Runs in the `python/` project environment:
 `uv run --project ../python python run.py --name synth_100k --h5ad ...`.
@@ -37,8 +42,7 @@ HERE = Path(__file__).parent
 MC_ENV = {"MC_HOST_bench": "http://bench:benchbench@127.0.0.1:9000"}
 # Time for `mc admin trace` to attach before, and to flush after, a run.
 TRACE_SETTLE_S = 1.0
-S3_ENV = {
-    "AWS_ENDPOINT": "http://127.0.0.1:9000",
+MINIO_ENV = {
     "AWS_ACCESS_KEY_ID": "bench",
     "AWS_SECRET_ACCESS_KEY": "benchbench",
     "AWS_REGION": "us-east-1",
@@ -48,7 +52,7 @@ SEED = 42
 
 
 @beartype
-def _traced(cmd: list[str], url: str, cells: Path, endpoint: str) -> dict:
+def _traced(cmd: list[str], url: str, cells: Path, env: dict[str, str]) -> dict:
     """Run one reader process under `mc admin trace`.
 
     Returns the reader's JSON plus the S3 calls it made and the bytes the
@@ -64,7 +68,7 @@ def _traced(cmd: list[str], url: str, cells: Path, endpoint: str) -> dict:
             text=True,
         )
         time.sleep(TRACE_SETTLE_S)
-        r = _read(cmd, url, cells, endpoint)
+        r = _read(cmd, url, cells, env)
         time.sleep(TRACE_SETTLE_S)
         trace.terminate()
         trace.wait()
@@ -99,8 +103,10 @@ def _workloads(n_cells: int, out: Path) -> dict[str, Path]:
 
 
 @beartype
-def _contenders(name: str) -> dict[str, tuple[list[str], str]]:
+def _contenders(name: str, prefix: str) -> dict[str, tuple[list[str], str]]:
     """Reader command and URL per contender, from what prepare.py wrote.
+
+    URLs are `<prefix>/<name>/<contender>`, the layout prepare.py uploads.
 
     bxatlas and Zarr run in this env (the local bxatlas build); TileDB-SOMA
     runs as a standalone uv script, so `uv run` resolves its env first.
@@ -109,31 +115,35 @@ def _contenders(name: str) -> dict[str, tuple[list[str], str]]:
     out = {
         f"bxatlas_{cps}": (
             [sys.executable, str(HERE / "bxatlas" / "read.py")],
-            f"s3://atlas/{name}/bxatlas_{cps}",
+            f"{prefix}/{name}/bxatlas_{cps}",
         )
         for cps in report["bxatlas"]
     }
     if "zarr" in report:
         out["zarr"] = (
             [sys.executable, str(HERE / "zarr" / "read.py")],
-            f"s3://atlas/{name}/zarr",
+            f"{prefix}/{name}/zarr",
         )
     if "tiledb" in report:
         out["tiledb"] = (
             ["uv", "run", "--quiet", str(HERE / "tiledb" / "read.py")],
-            f"s3://atlas/{name}/tiledb",
+            f"{prefix}/{name}/tiledb",
         )
     return out
 
 
 @beartype
 def _read(
-    cmd: list[str], url: str, cells: Path, endpoint: str, extra: list[str] | None = None
+    cmd: list[str],
+    url: str,
+    cells: Path,
+    env: dict[str, str],
+    extra: list[str] | None = None,
 ) -> dict:
     """Run one reader process and parse its JSON line."""
     res = subprocess.run(
         [*cmd, "--url", url, "--cells", str(cells), *(extra or [])],
-        env={**os.environ, **S3_ENV, "AWS_ENDPOINT": endpoint},
+        env=env,
         capture_output=True,
         text=True,
         check=True,
@@ -149,8 +159,14 @@ def _read(
 @click.option("--contender", "pick", multiple=True, help="Run only these contenders")
 @click.option(
     "--endpoint",
-    default="http://127.0.0.1:9000",
-    help="S3 endpoint the readers use, e.g. the toxiproxy port for latency",
+    default=None,
+    help="MinIO endpoint, e.g. http://127.0.0.1:9000 or the toxiproxy port; "
+    "omit for AWS S3",
+)
+@click.option(
+    "--prefix",
+    default="s3://atlas",
+    help="Bucket and prefix the data sets were uploaded under",
 )
 @click.option("--tag", default="", help="Suffix for runs<tag>.jsonl")
 @beartype
@@ -160,18 +176,25 @@ def main(
     reps: int,
     only: tuple[str, ...],
     pick: tuple[str, ...],
-    endpoint: str,
+    endpoint: str | None,
+    prefix: str,
     tag: str,
 ) -> None:
     """Verify, then time every workload for every contender."""
     adata = ad.read_h5ad(h5ad, backed="r")
     work = _workloads(adata.n_obs, HERE / "results" / name / "cells")
-    contenders = {c: v for c, v in _contenders(name).items() if not pick or c in pick}
+    contenders = {
+        c: v for c, v in _contenders(name, prefix).items() if not pick or c in pick
+    }
+    if endpoint is None:
+        env = dict(os.environ)
+    else:
+        env = {**os.environ, **MINIO_ENV, "AWS_ENDPOINT": endpoint}
 
     want = sp.csr_matrix(adata.X[np.load(work["rand_1"])])
     for c, (cmd, url) in contenders.items():
         dump = HERE / "results" / name / f"verify_{c}.npz"
-        _read(cmd, url, work["rand_1"], endpoint, ["--out", str(dump)])
+        _read(cmd, url, work["rand_1"], env, ["--out", str(dump)])
         got = sp.load_npz(dump)
         expect = want
         if c.startswith("bxatlas"):
@@ -186,7 +209,10 @@ def main(
     for w in only or work:
         for _ in range(reps):
             for c, (cmd, url) in contenders.items():
-                r = _traced(cmd, url, work[w], endpoint)
+                if endpoint is None:
+                    r = _read(cmd, url, work[w], env)
+                else:
+                    r = _traced(cmd, url, work[w], env)
                 rows.append(r | {"workload": w, "contender": c, "endpoint": endpoint})
     out = HERE / "results" / name / f"runs{tag}.jsonl"
     out.write_text("".join(json.dumps(r) + "\n" for r in rows))
@@ -195,17 +221,22 @@ def main(
     for r in rows:
         by[(r["workload"], r["contender"])].append(r)
     click.echo(
-        "| workload | contender | open s | read s | requests | MB sent | peak RSS MB |"
+        "| workload | contender | open s | read s | requests | MB sent "
+        "| client requests | client MB | peak RSS MB |"
     )
-    click.echo("|---|---|---|---|---|---|---|")
+    click.echo("|---|---|---|---|---|---|---|---|---|")
     for (w, c), rs in by.items():
 
-        def med(k: str, rs: list[dict] = rs) -> float:
-            return statistics.median(x[k] for x in rs)
+        def med(k: str, fmt: str, rs: list[dict] = rs) -> str:
+            if k not in rs[0]:
+                return "-"
+            return format(statistics.median(x[k] for x in rs), fmt)
 
         click.echo(
-            f"| {w} | {c} | {med('open_s'):.3f} | {med('read_s'):.3f} | "
-            f"{med('requests'):.0f} | {med('mb_sent'):.1f} | {med('maxrss_mb'):.0f} |"
+            f"| {w} | {c} | {med('open_s', '.3f')} | {med('read_s', '.3f')} | "
+            f"{med('requests', '.0f')} | {med('mb_sent', '.1f')} | "
+            f"{med('client_requests', '.0f')} | {med('client_mb', '.1f')} | "
+            f"{med('maxrss_mb', '.0f')} |"
         )
 
 

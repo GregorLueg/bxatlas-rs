@@ -3,9 +3,11 @@
 //!
 //! Opening fetches `manifest.json` and nothing else. The first read that
 //! touches a shard fetches its header and tail (two ranged GETs) and keeps the
-//! chunk offsets. A read then fetches the chunks it needs, coalesced by
-//! `object_store`, and decodes them with the bixverse codec. The API is
-//! synchronous; a private tokio runtime drives the requests.
+//! chunk offsets. A read then fetches the chunks it needs, nearby ranges
+//! merged and long spans split (see [`get_ranges_split`]), and decodes them
+//! with the bixverse codec. Every request and the bytes it returned are
+//! counted, see [`IoStats`]. The API is synchronous; a process-wide tokio
+//! runtime drives the requests.
 
 use bixverse_sc_data::prelude::*;
 use bixverse_sc_data::store::chunk_index::CellChunkIndex;
@@ -19,6 +21,7 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use rayon::prelude::*;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::errors::BxAtlasError;
@@ -66,6 +69,36 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, BxAtlasError> {
     Ok(RUNTIME.get().expect("set above"))
 }
 
+/// Requests made and bytes received by one [`Experiment`] since it was opened.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoStats {
+    /// Successful GET requests, the manifest included.
+    pub requests: u64,
+    /// Body bytes those requests returned, coalescing gaps included.
+    pub bytes: u64,
+}
+
+/// Running [`IoStats`], shared with the readahead task.
+#[derive(Default)]
+struct IoCounters {
+    /// Successful GET requests so far.
+    requests: AtomicU64,
+    /// Body bytes received so far.
+    bytes: AtomicU64,
+}
+
+impl IoCounters {
+    /// Count one successful GET.
+    ///
+    /// ### Params
+    ///
+    /// * `body` - What it returned
+    fn add(&self, body: &Bytes) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+    }
+}
+
 /// An experiment opened for reading.
 pub struct Experiment {
     /// Where the objects live.
@@ -83,6 +116,8 @@ pub struct Experiment {
     readahead: Mutex<Option<GeneReadahead>>,
     /// The shared runtime, see [`runtime`].
     rt: &'static tokio::runtime::Runtime,
+    /// Every GET so far, see [`Self::io_stats`].
+    io: Arc<IoCounters>,
 }
 
 /// Genes fetched ahead, and the fetch behind them.
@@ -116,6 +151,8 @@ impl Experiment {
         let (store, root) = store_for(url)?;
         let path = object_path(&root, MANIFEST_FILE)?;
         let bytes = rt.block_on(async { store.get(&path).await?.bytes().await })?;
+        let io = IoCounters::default();
+        io.add(&bytes);
         let manifest = Manifest::from_json(&bytes)?;
         let n_shards = manifest.measurement(RNA)?.shards.len();
         Ok(Self {
@@ -126,7 +163,20 @@ impl Experiment {
             genes: OnceLock::new(),
             readahead: Mutex::new(None),
             rt,
+            io: Arc::new(io),
         })
+    }
+
+    /// Requests and bytes so far.
+    ///
+    /// ### Returns
+    ///
+    /// The counts since [`Self::open`], the manifest fetch included.
+    pub fn io_stats(&self) -> IoStats {
+        IoStats {
+            requests: self.io.requests.load(Ordering::Relaxed),
+            bytes: self.io.bytes.load(Ordering::Relaxed),
+        }
     }
 
     /// The manifest.
@@ -153,6 +203,7 @@ impl Experiment {
         let bytes = self
             .rt
             .block_on(async { self.store.get(&path).await?.bytes().await })?;
+        self.io.add(&bytes);
         let hash = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&bytes));
         if bytes.len() as u64 != table.size || hash != table.xxh3 {
             return Err(BxAtlasError::ObjectMismatch(table.path.clone()));
@@ -301,8 +352,8 @@ impl Experiment {
     ) -> Result<CellChunkIndex, BxAtlasError> {
         let path = object_path(&self.root, rel)?;
         let (head, tail) = futures::try_join!(
-            self.store.get_range(&path, 0..V5_HEADER_LEN as u64),
-            self.store.get_range(&path, tail_start..size),
+            self.counted_get_range(&path, 0..V5_HEADER_LEN as u64),
+            self.counted_get_range(&path, tail_start..size),
         )?;
         Ok(CellChunkIndex::from_header_tail(&head, &tail, tail_start)?)
     }
@@ -423,14 +474,16 @@ impl Experiment {
                     &path,
                     &ranges(genes)?,
                     GENE_COALESCE_GAP,
+                    &self.io,
                 ))?
             }
         };
 
         if !next.is_empty() {
-            let (store, ranges) = (Arc::clone(&self.store), ranges(next)?);
+            let (store, io, ranges) =
+                (Arc::clone(&self.store), Arc::clone(&self.io), ranges(next)?);
             let h = self.rt.spawn(async move {
-                get_ranges_split(store.as_ref(), &path, &ranges, GENE_COALESCE_GAP).await
+                get_ranges_split(store.as_ref(), &path, &ranges, GENE_COALESCE_GAP, &io).await
             });
             *self.readahead.lock().expect("readahead lock") = Some((next.to_vec(), h));
         }
@@ -454,7 +507,34 @@ impl Experiment {
             .map(|&c| index.chunk_range(c))
             .collect::<Result<Vec<_>, _>>()?;
         let path = object_path(&self.root, &self.manifest.measurement(RNA)?.shards[s].path)?;
-        get_ranges_split(self.store.as_ref(), &path, &ranges, CELL_COALESCE_GAP).await
+        get_ranges_split(
+            self.store.as_ref(),
+            &path,
+            &ranges,
+            CELL_COALESCE_GAP,
+            &self.io,
+        )
+        .await
+    }
+
+    /// Fetch one byte range and count it in [`Self::io_stats`].
+    ///
+    /// ### Params
+    ///
+    /// * `path` - Object
+    /// * `range` - Byte range
+    ///
+    /// ### Returns
+    ///
+    /// The bytes.
+    async fn counted_get_range(
+        &self,
+        path: &ObjectPath,
+        range: Range<u64>,
+    ) -> object_store::Result<Bytes> {
+        let b = self.store.get_range(path, range).await?;
+        self.io.add(&b);
+        Ok(b)
     }
 
     /// The chunk index of a loaded shard.
@@ -528,6 +608,7 @@ where
 /// * `path` - The object
 /// * `ranges` - Byte ranges, any order, may overlap
 /// * `gap` - Largest gap fetched to merge two ranges
+/// * `io` - Counts every GET
 ///
 /// ### Returns
 ///
@@ -537,6 +618,7 @@ async fn get_ranges_split(
     path: &ObjectPath,
     ranges: &[Range<u64>],
     gap: u64,
+    io: &IoCounters,
 ) -> Result<Vec<Bytes>, BxAtlasError> {
     let mut sorted: Vec<&Range<u64>> = ranges.iter().collect();
     sorted.sort_unstable_by_key(|r| r.start);
@@ -559,7 +641,11 @@ async fn get_ranges_split(
     // readahead
     let futs: Vec<_> = gets
         .iter()
-        .map(|g| store.get_range(path, g.clone()))
+        .map(|g| async move {
+            let b = store.get_range(path, g.clone()).await?;
+            io.add(&b);
+            Ok::<_, object_store::Error>(b)
+        })
         .collect();
     let parts: Vec<Bytes> = stream::iter(futs)
         .buffered(GET_CONCURRENCY)
@@ -890,6 +976,33 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_io_stats_count_every_request() {
+        let (_d, _, exp) = setup(12, 5);
+        let manifest_len = fs::metadata(exp.join(MANIFEST_FILE)).unwrap().len();
+        let e = Experiment::open(&exp.to_string_lossy()).unwrap();
+        assert_eq!(
+            e.io_stats(),
+            IoStats {
+                requests: 1,
+                bytes: manifest_len
+            }
+        );
+        e.read_cells::<u32>(&[0], &DataLayerReturn::Raw).unwrap();
+        let shard = &e.manifest().measurement(RNA).unwrap().shards[0];
+        let chunk = e.index(0).chunk_range(0).unwrap();
+        assert_eq!(
+            e.io_stats(),
+            IoStats {
+                requests: 4,
+                bytes: manifest_len
+                    + V5_HEADER_LEN as u64
+                    + (shard.size - shard.tail_start)
+                    + (chunk.end - chunk.start)
+            }
+        );
+    }
+
+    #[test]
     fn test_remote_out_of_range() {
         let (_d, _, exp) = setup(12, 5);
         let e = Experiment::open(&exp.to_string_lossy()).unwrap();
@@ -974,7 +1087,13 @@ mod tests {
             5..n as u64,
         ];
         let got = rt
-            .block_on(get_ranges_split(&store, &path, &ranges, GENE_COALESCE_GAP))
+            .block_on(get_ranges_split(
+                &store,
+                &path,
+                &ranges,
+                GENE_COALESCE_GAP,
+                &IoCounters::default(),
+            ))
             .unwrap();
         for (r, g) in ranges.iter().zip(&got) {
             assert_eq!(g.as_ref(), &data[r.start as usize..r.end as usize]);

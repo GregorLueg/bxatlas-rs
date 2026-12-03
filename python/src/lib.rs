@@ -131,6 +131,16 @@ impl Experiment {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    /// Requests made and bytes received since the experiment was opened.
+    ///
+    /// ### Returns
+    ///
+    /// `(requests, bytes)`, the manifest fetch included.
+    fn io_stats(&self) -> (u64, u64) {
+        let s = self.inner.io_stats();
+        (s.requests, s.bytes)
+    }
+
     /// Read raw counts of cells as CSR parts.
     ///
     /// ### Params

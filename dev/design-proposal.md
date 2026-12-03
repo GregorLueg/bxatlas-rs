@@ -23,9 +23,10 @@ Carried over from the atlas-scale proposal:
 - **Select once remotely, compute many times locally.** HVG, PCA, kNN,
   clustering, DGE all read the data many times. They run on a materialised
   local v5 store. One-pass jobs (atlas-wide QC, one signature across 40M
-  cells, pseudobulk) stream from the bucket instead. The shape A PoC does
-  put a remote cell reader behind `SingleCellReading` (`src/remote.rs`), for
-  benchmarking against Zarr; whether it stays is open.
+  cells, pseudobulk) stream from the bucket instead. Both stay: materialise
+  writes a plain local v5 store (CSR and CSC) for parameter sweeps, and a
+  remote reader behind `SingleCellReading` serves one-pass work across the
+  atlas, e.g. AUCell on a user gene set over every cell (section 4).
 - **Union feature space.** Each dataset keeps the genes it measured, keyed by
   unversioned Ensembl ID. The atlas universe is the union plus a dataset x
   gene presence matrix, so "not measured" stays distinct from zero. Remap on
@@ -124,10 +125,70 @@ The benchmarks pick it.
 
 ## 4. Catalogue across experiments
 
-A DuckDB catalogue over the experiments' manifests and parquet: datasets,
-samples, cells, features, presence, fragments, gene summaries, snapshots.
-Rust receives fragment lists, cell masks and the feature remap, nothing else.
-DuckLake against a plain DuckDB file plus parquet is open.
+Agreed 2026-12-03.
+
+**Two layers.** An experiment owns its bytes: immutable once written, the
+manifest goes up last and is the commit, readable with no catalogue at all.
+The catalogue (DuckLake: metadata in DuckDB, Postgres or MySQL, data in
+parquet) owns which experiments exist, snapshots, harmonised cell metadata
+and the gene universe. It is an index over the experiments and can be rebuilt
+from their manifests and parquet. Removing an experiment is a catalogue
+change; its objects are garbage collected later.
+
+**Catalogue tables.**
+
+- `experiments`: id, url, n_cells, snapshot range.
+- `shards`: the manifest shard tables, so opening the atlas is one query, not
+  one manifest GET per experiment. Manifests on S3 stay the reference.
+  Per-shard cell type counts let a query skip shards.
+- `cells`: harmonised columns only (cell type ontology id, donor, tissue,
+  assay, QC), partitioned by experiment, keyed by `(experiment_id,
+  local_row)`. Experiment-specific columns stay in that experiment's
+  `obs.parquet` (the CELLxGENE Census split).
+- `genes`: the universe, global gene id to unversioned Ensembl id.
+- `gene_maps`: per experiment, local gene id to global gene id. Presence is
+  derived from it.
+- Gene summaries per experiment (nnz, mean, pseudobulk per cell type) for the
+  common atlas-wide gene questions without touching counts.
+
+**Cell identity.** The stable key is `(experiment_id, local_row)`, packable
+into a `u64`. A dense global index exists only within a pinned snapshot: each
+experiment gets a contiguous range, so the map is a prefix sum of length
+`n_experiments + 1` (KBs), not a per-cell table (8 B per cell, 320 MB at 40M).
+Queries return selections, `(experiment_id, local_row)` sorted by experiment;
+the only dense index a user sees is `0..n_selected` of the result.
+
+**Gene identity.** Ingest sorts each experiment's genes by Ensembl id, and
+the universe is sorted the same way. Every local to global map is then
+monotone: remapping a chunk is one gather and rows stay sorted.
+
+**Rust stays database agnostic.** Python (`duckdb`, polars) and R (`duckdb`)
+run the SQL and hand Rust Arrow tables: experiments with their shard tables,
+gene maps, selections. Rust holds an `Atlas` with the experiment list, the
+cell offset prefix sum and the gene maps, opens experiments lazily, and never
+links DuckDB. The experiment loading query is duplicated in both wrappers,
+accepted.
+
+**Reads.**
+
+- Materialise: selection in, a plain local v5 store out (CSR and CSC,
+  `obs.parquet`, presence side table). Cells from different experiments live
+  in different local gene spaces, so chunks are decoded, remapped to the
+  union and re-encoded; no byte copy across experiments. Re-encode cost is
+  unmeasured.
+- Remote: `Atlas` implements `SingleCellReading`, built on `Experiment`: map
+  indices, group by experiment, read, remap, restore order.
+  `dims().total_genes` is the universe size.
+- Atlas-wide scoring (AUCell and friends) streams cells per experiment and
+  maps the gene set into each experiment's local ids instead of remapping
+  every chunk.
+- Gene-major per experiment (`genes.bx`) and gene summaries in the catalogue,
+  both: summaries for fixed questions, gene-major for a gene in an arbitrary
+  cell subset. An atlas-wide gene read is at least one range read per
+  experiment.
+
+**Feature space of a materialised store:** the union, with a dataset x gene
+presence table alongside, so "not measured" stays distinct from zero.
 
 ## 5. Fair comparison
 
@@ -171,9 +232,16 @@ peak memory. Every table states machine, region, dataset and versions.
 
 1. Shape A or B (section 3).
 2. Fragment size, and fragment-level against per-cell compression.
-3. Gene-major copy: mandatory, optional per dataset, or dropped in favour of
-   gene summaries in the catalogue. Doubles cold storage.
-4. Pre- or post-QC counts in the cold store.
-5. Library size over native genes or over the analysis universe.
-6. Ontology IDs mandatory at ingest, or allowed missing.
-7. Feather or parquet for the materialised local obs.
+3. Pre- or post-QC counts in the cold store.
+4. Library size over native genes or over the analysis universe.
+5. Ontology IDs mandatory at ingest, or allowed missing.
+6. Feather or parquet for the materialised local obs.
+7. Cell sort key at ingest: harmonised cell type then sample, with PCA plus
+   k-means only where unannotated? Upper bound on the gain at 972k cells:
+   contiguous 1 % reads in 0.07 s against 1.52 s random. A real cell type
+   query is several runs per experiment, not one. Sorting makes ingest two
+   passes.
+8. Small experiments make tiny shards and request-bound reads. Unmeasured.
+9. Does DuckLake register existing parquet files without rewriting them?
+   Check its docs before relying on it for `cells`.
+10. Re-encode cost at materialise: time it on 300k cells.

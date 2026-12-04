@@ -26,4 +26,4 @@ concurrency:
 
 jobs:
   test:
-    uses: GregorLueg/personal-actions/.github/workflows/rust-test.yml@v1
+    uses: bixverse/actions/.github/workflows/rust-test.yml@v1

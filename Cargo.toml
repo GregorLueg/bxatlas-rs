@@ -5,7 +5,7 @@ edition = "2024"
 authors = ["Gregor Lueg <gregorlueg@me.com>", "Mi Trinh <mi.k.trinh@gmail.com>"]
 license = "MIT"
 description = "Atlas-scale, cloud-first storage for single cell counts, built on the bixverse v5 format"
-repository = "https://github.com/GregorLueg/bxatlas-rs"
+repository = "https://github.com/bixverse/bxatlas-rs"
 readme = "README.md"
 publish = false
 
